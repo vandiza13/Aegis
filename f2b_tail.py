@@ -38,15 +38,21 @@ def parse_lines(raw: bytes, strict_partial=True):
 
     Returns (events, consumed_bytes). consumed_bytes stops before an
     incomplete trailing line so the caller can re-read it next pass.
+
+    Lines are split on b"\\n" only and offsets are counted in raw bytes.
+    str.splitlines() also splits on \\x0c, \\x1c, \\u2028 ... and re-encoding
+    after errors="replace" changes byte lengths; either one would wedge the
+    tailer forever on a single odd line (attacker-controlled text such as ssh
+    usernames can reach the fail2ban log).
     """
-    text = raw.decode("utf-8", "replace")
+    parts = raw.split(b"\n")
+    tail = parts.pop()                  # bytes after the last \n (partial line)
     events = []
     consumed = 0
-    for line in text.splitlines(keepends=True):
-        if strict_partial and not line.endswith("\n"):
-            break
-        consumed += len(line.encode("utf-8", "replace"))
-        m = LOG_RE.match(line.rstrip("\n"))
+    for i, part in enumerate(parts + ([tail] if tail and not strict_partial else [])):
+        if i < len(parts):
+            consumed += len(part) + 1
+        m = LOG_RE.match(part.decode("utf-8", "replace").rstrip("\r"))
         if not m:
             continue
         g = m.groupdict()
@@ -165,7 +171,7 @@ def backfill_rotated(node, path, publish=None):
             continue
         dedup = {}
         for e in events:
-            dedup[(e["epoch"], e["jail"], e["action"], e["ip"])] = e
+            dedup[(e["epoch"], e["ms"], e["jail"], e["action"], e["ip"])] = e
         rows = [dict(v, node=node) for v in dedup.values()]
         out[f] = insert_events(rows, node=node)
     return out

@@ -60,6 +60,7 @@ git clone <this-repo> . && python3 -m venv venv
 ./venv/bin/pip install -r requirements.txt
 
 # GeoIP database (free, no API key): https://db-ip.com/db/download/ip-to-city-lite
+sudo mkdir -p data
 sudo curl -o data/dbip-city-lite.mmdb <db-ip-url>
 
 cp .env.example .env && sudo install -m 600 .env /opt/aegis/aegis.env
@@ -81,6 +82,14 @@ sudo F2B_INGEST_KEY=<key-for-this-node> \
 
 Generate a key per node: `openssl rand -hex 24`, put it in `F2B_INGEST_KEYS` on the
 central box as `node:key`. Keys are bound to a node id; claiming another id returns 403.
+
+The agent reads `F2B_CENTRAL`, `F2B_NODE` and `F2B_INGEST_KEY` from its environment
+(`/opt/aegis-agent/agent.env`), so the key never appears in `ps` output. State lives in
+`/var/lib/aegis-agent`; an existing `/var/lib/f2b-agent` is reused automatically.
+
+Only roll-up jails (`recidive`) are excluded from totals, top countries, heatmap,
+trend and posture, so a repeat offender is not counted twice. They still appear in the
+per-jail breakdown and the live feed.
 
 ## Security notes
 

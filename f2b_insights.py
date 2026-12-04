@@ -5,9 +5,13 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter
 
-from f2b_core import db, tz_offset_hours
+from f2b_core import db, no_rollup, tz_offset_hours
 
 router = APIRouter()
+
+# recidive re-bans an IP another jail already banned: keep it out of totals
+NR = no_rollup()
+ROLLUP_SQL = no_rollup()[len(" AND "):]
 
 
 def _since(hours):
@@ -29,7 +33,8 @@ def attackers(limit: int = 12, hours: int = 720, node: str = None):
     with db() as c:
         rows = c.execute(
             "SELECT ip, COUNT(*) hits,"
-            " SUM(action='Ban') bans, SUM(action='Unban') unbans,"
+            " SUM(action='Ban' AND " + ROLLUP_SQL + ") bans,"
+            " SUM(action='Unban') unbans,"
             " MIN(epoch) first_seen, MAX(epoch) last_seen,"
             " COUNT(DISTINCT node) node_spread,"
             " COUNT(DISTINCT jail) jail_spread,"
@@ -39,7 +44,8 @@ def attackers(limit: int = 12, hours: int = 720, node: str = None):
             [since] + nargs + [lim]).fetchall()
         geos = {r["ip"]: dict(r) for r in c.execute(
             "SELECT ip,country,cc,city,lat,lon FROM geo").fetchall()}
-        banned = {r["ip"] for r in c.execute("SELECT ip FROM banned").fetchall()}
+        banned = {r["ip"] for r in c.execute(
+            "SELECT ip FROM banned WHERE 1=1" + nf, nargs).fetchall()}
         jails = {}
         nodes = {}
         for r in c.execute(
@@ -78,20 +84,23 @@ def posture(hours: int = 24):
         cur = c.execute(
             "SELECT node, COUNT(*) bans, COUNT(DISTINCT ip) uniq,"
             " SUM(action='Ban') nb FROM events WHERE epoch>=?"
-            " AND action IN ('Ban','Found') GROUP BY node", (since,)).fetchall()
+            " AND action IN ('Ban','Found')" + NR + " GROUP BY node", (since,)).fetchall()
         old = {r["node"]: r["nb"] for r in c.execute(
             "SELECT node, SUM(action='Ban') nb FROM events WHERE epoch>=?"
-            " AND epoch<? AND action IN ('Ban','Found') GROUP BY node",
+            " AND epoch<? AND action IN ('Ban','Found')" + NR + " GROUP BY node",
             (prev, since)).fetchall()}
         active = {r["node"]: r["n"] for r in c.execute(
             "SELECT node, COUNT(*) n FROM banned GROUP BY node").fetchall()}
-        fail = {r["node"]: r["n"] for r in c.execute(
-            "SELECT node, count(*) n FROM nodes").fetchall()}
         last = {r["node"]: r["last_seen"] for r in c.execute(
             "SELECT node, last_seen FROM nodes").fetchall()}
     now = int(time.time())
+    # A node with no events in the window must still be scored: an agent that
+    # died sends nothing, and dropping it would hide the offline penalty.
+    rows = {r["node"]: dict(r) for r in cur}
+    for n in last:
+        rows.setdefault(n, {"node": n, "bans": 0, "uniq": 0, "nb": 0})
     nodes = []
-    for r in cur:
+    for r in rows.values():
         nb = r["nb"] or 0
         ob = old.get(r["node"], 0) or 0
         delta = 0 if not ob else round((nb - ob) * 100.0 / ob, 1)
@@ -124,7 +133,7 @@ def heatmap(days: int = 7, node: str = None):
     since = _since(days * 24)
     with db() as c:
         rows = c.execute(
-            "SELECT epoch FROM events WHERE action='Ban' AND epoch>=?" + nf,
+            "SELECT epoch FROM events WHERE action='Ban' AND epoch>=?" + NR + nf,
             [since] + nargs).fetchall()
     grid = {}
     for r in rows:
@@ -160,7 +169,7 @@ def trend(hours: int = 24, node: str = None):
         def cc(s, e):
             return {r["cc"]: (r["country"], r["n"]) for r in c.execute(
                 "SELECT cc, country, COUNT(*) n FROM events WHERE action='Ban'"
-                " AND epoch>=? AND epoch<? AND cc IS NOT NULL" + nf +
+                " AND epoch>=? AND epoch<? AND cc IS NOT NULL" + NR + nf +
                 " GROUP BY cc", [s, e] + nargs).fetchall()}
         cur_cc, old_cc = cc(cur_s, cur_s + 10 ** 9), cc(old_s, cur_s)
         cur_j = {r["jail"]: r["n"] for r in c.execute(
@@ -171,9 +180,9 @@ def trend(hours: int = 24, node: str = None):
             " AND epoch>=? AND epoch<?" + nf + " GROUP BY jail",
             [old_s, cur_s] + nargs).fetchall()}
         cur_t = c.execute("SELECT COUNT(*) FROM events WHERE action='Ban'"
-                          " AND epoch>=?" + nf, [cur_s] + nargs).fetchone()[0]
+                          " AND epoch>=?" + NR + nf, [cur_s] + nargs).fetchone()[0]
         old_t = c.execute("SELECT COUNT(*) FROM events WHERE action='Ban'"
-                          " AND epoch>=? AND epoch<?" + nf,
+                          " AND epoch>=? AND epoch<?" + NR + nf,
                           [old_s, cur_s] + nargs).fetchone()[0]
     countries = []
     for k in set(cur_cc) | set(old_cc):

@@ -90,6 +90,32 @@ for _ in range(3):
     t.pass_once()
 ok &= check("idle passes add no duplicates", count() == baseline, f"count={count()}")
 
+# ---- 7. odd bytes in a line must not wedge the tailer -------------------
+# str.splitlines() used to split on \x0c / \u2028 etc. and leave a "partial"
+# line that was never consumed; invalid UTF-8 shifted the byte offset.
+odd = log + ".odd"
+with open(odd, "wb") as fh:
+    fh.write(LINE.format(sec=10, n=10).encode())
+    fh.write(b"2026-12-04 12:00:11,000 fail2ban.filter [1]: INFO [sshd] "
+             b"user \xe2\x80\xa8 \x0c \x1c bad \xff\xfe utf8\r\n")
+    fh.write(LINE.format(sec=12, n=12).replace("10.0.0.", "10.7.0.").encode())
+t3 = f2b_tail.Tailer("rot-node", path=odd, backfill_bytes=10 ** 7)
+t3.pass_once()
+size = os.path.getsize(odd)
+ok &= check("odd line does not wedge offset", t3.offset == size,
+            f"offset={t3.offset} size={size}")
+with f2b_core.db() as c:
+    n3 = c.execute("select count(*) from events where ip='10.7.0.12'").fetchone()[0]
+ok &= check("line after odd line ingested", n3 == 1, f"got={n3}")
+
+import agent  # noqa: E402  (stdlib only)
+with open(odd, "rb") as fh:
+    raw = fh.read()
+ev, consumed = agent.parse_chunk(raw)
+ok &= check("agent parser: offset matches bytes", consumed == len(raw),
+            f"consumed={consumed} len={len(raw)}")
+ok &= check("agent parser: both bans parsed", len(ev) == 2, f"got={len(ev)}")
+
 print()
 print("RESULT:", "ALL PASS" if ok else "FAILURES PRESENT")
 sys.exit(0 if ok else 1)

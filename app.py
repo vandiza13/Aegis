@@ -10,8 +10,12 @@ Env:
   F2B_INGEST_KEYS   "node:key,node:key"      (empty = ingest disabled)
 """
 import asyncio
+import hmac
+import ipaddress
 import json
 import os
+import re
+import socket
 import subprocess
 import threading
 import time
@@ -131,7 +135,7 @@ def sync_local():
                            datetime.fromtimestamp(since, tz=timezone.utc)
                            .strftime("%Y-%m-%d %H:%M:%S"), since))
                 n += 1
-    upsert_node(LOCAL_NODE, os.uname().nodename, "builtin", jails,
+    upsert_node(LOCAL_NODE, socket.gethostname(), "builtin", jails,
                 json.dumps({"jails": statuses, "ts": int(time.time())},
                            separators=(",", ":")))
     return n
@@ -155,29 +159,104 @@ def require_key(x_api_key: str = Header(default=None), x_f2b_node: str = Header(
     km = _keymap()
     if not km:
         raise HTTPException(status_code=503, detail="ingest disabled (no keys configured)")
-    if not x_api_key or x_api_key not in km:
+    matched = None
+    if x_api_key:
+        for k, node in km.items():
+            if hmac.compare_digest(x_api_key, k):
+                matched = node
+    if matched is None:
         raise HTTPException(status_code=401, detail="bad ingest key")
-    return km[x_api_key]
+    return matched
+
+
+# --------------------------------------------------------------- ingest input
+# Everything an agent sends ends up in the browser. Only accept the shapes
+# fail2ban can actually produce, so a leaked node key cannot inject markup.
+_NAME_RE = re.compile(r"^[A-Za-z0-9_.@:-]{1,64}$")
+_HOST_RE = re.compile(r"^[A-Za-z0-9_.-]{1,253}$")
+_ACTIONS = {"Ban", "Unban", "Found"}
+
+
+def _ip(v) -> str:
+    s = str(v).strip()
+    ipaddress.ip_address(s)             # ValueError if not an IP
+    return s
+
+
+def _name(v) -> str:
+    s = str(v).strip()
+    if not _NAME_RE.match(s):
+        raise ValueError(f"bad name: {s[:40]!r}")
+    return s
+
+
+def _clean_event(e: dict, node: str) -> dict:
+    ts = str(e["ts"])
+    datetime.strptime(ts, "%Y-%m-%d %H:%M:%S")
+    if e["action"] not in _ACTIONS:
+        raise ValueError("bad action")
+    jail = _name(e["jail"])
+    grp = e.get("group")
+    grp = _name(grp) if grp else group_of(jail)
+    return {"ts": ts, "epoch": int(e["epoch"]), "ms": int(e.get("ms") or 0),
+            "jail": jail, "action": e["action"], "ip": _ip(e["ip"]),
+            "group_name": grp, "node": node}
+
+
+def _clean_status(s: dict) -> dict:
+    out = {"jail": _name(s.get("jail")), "present": bool(s.get("present"))}
+    for k in ("currently_failed", "total_failed", "currently_banned", "total_banned"):
+        v = s.get(k)
+        out[k] = int(v) if isinstance(v, (int, float)) else None
+    ips = []
+    for ip in s.get("banned_ips") or []:
+        try:
+            ips.append(_ip(ip))
+        except ValueError:
+            continue
+    out["banned_ips"] = ips
+    if s.get("error"):
+        out["error"] = str(s["error"])[:200]
+    return out
+
+
+def _payload_node(payload: dict, allowed_node: str) -> str:
+    node = str(payload.get("node") or allowed_node).strip()
+    if node != allowed_node:
+        raise HTTPException(status_code=403, detail="key is not valid for this node")
+    return node
+
+
+def _replace_banned(node: str, statuses: list) -> None:
+    with db() as c:
+        c.execute("DELETE FROM banned WHERE node=?", (node,))
+        now = int(time.time())
+        for s in statuses:
+            if not s.get("present"):
+                continue
+            for ip in s.get("banned_ips", []):
+                row = c.execute(
+                    "SELECT MIN(epoch) FROM events WHERE ip=? AND action='Ban'"
+                    " AND node=?", (ip, node)).fetchone()
+                since = row[0] if row and row[0] else now
+                c.execute("INSERT OR REPLACE INTO banned(node,ip,since,epoch)"
+                          " VALUES(?,?,?,?)",
+                          (node, ip,
+                           datetime.fromtimestamp(since, tz=timezone.utc)
+                           .strftime("%Y-%m-%d %H:%M:%S"), since))
 
 
 @app.post("/api/ingest")
 async def ingest(payload: dict, x_api_key: str = Header(default=None),
                  x_f2b_node: str = Header(default=None)):
     allowed_node = require_key(x_api_key, x_f2b_node)
-    node = (payload.get("node") or allowed_node).strip()
-    if node != allowed_node:
-        raise HTTPException(status_code=403, detail="key is not valid for this node")
+    node = _payload_node(payload, allowed_node)
     events = payload.get("events") or []
     clean = []
-    for e in events:
+    for e in events if isinstance(events, list) else []:
         try:
-            clean.append({"ts": e["ts"], "epoch": int(e["epoch"]),
-                          "ms": int(e.get("ms") or 0),
-                          "jail": e["jail"], "action": e["action"],
-                          "ip": e["ip"],
-                          "group_name": e.get("group") or group_of(e["jail"]),
-                          "node": node})
-        except (KeyError, TypeError, ValueError):
+            clean.append(_clean_event(e, node))
+        except (KeyError, TypeError, ValueError, AttributeError):
             continue
     new = await asyncio.to_thread(insert_events, clean, node)
     if new:
@@ -195,32 +274,28 @@ async def ingest(payload: dict, x_api_key: str = Header(default=None),
 async def ingest_status(payload: dict, x_api_key: str = Header(default=None),
                         x_f2b_node: str = Header(default=None)):
     allowed_node = require_key(x_api_key, x_f2b_node)
-    node = (payload.get("node") or allowed_node).strip()
-    if node != allowed_node:
-        raise HTTPException(status_code=403, detail="key is not valid for this node")
-    jails = payload.get("jail_list") or []
-    statuses = payload.get("jails") or []
-    await asyncio.to_thread(upsert_node, node, payload.get("host") or node,
-                            payload.get("agent") or "agent", jails,
-                            json.dumps({"jails": statuses,
-                                        "spool": payload.get("spool")},
+    node = _payload_node(payload, allowed_node)
+    jails, statuses = [], []
+    for j in payload.get("jail_list") or []:
+        try:
+            jails.append(_name(j))
+        except ValueError:
+            continue
+    for s in payload.get("jails") or []:
+        try:
+            statuses.append(_clean_status(s))
+        except (TypeError, ValueError, AttributeError):
+            continue
+    host = str(payload.get("host") or "")
+    host = host if _HOST_RE.match(host) else node
+    agent = str(payload.get("agent") or "agent")
+    agent = agent if _NAME_RE.match(agent) else "agent"
+    spool = payload.get("spool")
+    spool = spool if isinstance(spool, int) else None
+    await asyncio.to_thread(upsert_node, node, host, agent, jails,
+                            json.dumps({"jails": statuses, "spool": spool},
                                        separators=(",", ":")))
-    with db() as c:
-        c.execute("DELETE FROM banned WHERE node=?", (node,))
-        now = int(time.time())
-        for s in statuses:
-            if not s.get("present"):
-                continue
-            for ip in s.get("banned_ips", []):
-                row = c.execute(
-                    "SELECT MIN(epoch) FROM events WHERE ip=? AND action='Ban'"
-                    " AND node=?", (ip, node)).fetchone()
-                since = row[0] if row and row[0] else now
-                c.execute("INSERT OR REPLACE INTO banned(node,ip,since,epoch)"
-                          " VALUES(?,?,?,?)",
-                          (node, ip,
-                           datetime.fromtimestamp(since, tz=timezone.utc)
-                           .strftime("%Y-%m-%d %H:%M:%S"), since))
+    await asyncio.to_thread(_replace_banned, node, statuses)
     publish({"type": "node", "data": {"node": node, "jails": statuses}})
     return {"ok": True, "node": node, "jails": len(statuses)}
 
@@ -274,7 +349,7 @@ async def favicon():
 
 @app.get("/", response_class=HTMLResponse)
 async def index():
-    with open(os.path.join(APP_DIR, "static", "index.html")) as fh:
+    with open(os.path.join(APP_DIR, "static", "index.html"), encoding="utf-8") as fh:
         return HTMLResponse(fh.read())
 
 

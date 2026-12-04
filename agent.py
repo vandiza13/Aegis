@@ -33,8 +33,10 @@ import urllib.error
 import urllib.request
 from datetime import datetime
 
-VERSION = "2.0.0"
+VERSION = "2.0.1"
 BACKFILL_BYTES = 2_000_000          # ~2 MB of log on first boot
+STATE_DIR = "/var/lib/aegis-agent"  # created 0700 by deploy/deploy_agent.sh
+LEGACY_STATE_DIR = "/var/lib/f2b-agent"
 MAX_BATCH = 500                     # events per POST
 SPOOL_KEEP = 50_000                 # cap the outbox
 
@@ -49,7 +51,8 @@ LOG_RE = re.compile(
 JAIL_GROUP = {"sshd": "auth", "recidive": "recidive",
               "nginx-botsearch": "web", "nginx-http-auth": "web",
               "nginx-noscript": "web", "nginx-badbots": "web",
-              "nginx-req-limit": "web", "postfix": "mail", "dovecot": "mail",
+              "nginx-req-limit": "web", "nginx-limit-req": "web",
+              "postfix": "mail", "dovecot": "mail",
               "mikrotik": "net", "proxmox": "infra"}
 
 
@@ -85,6 +88,10 @@ class Cfg:
 
     def spool(self, kind: str, payload: dict) -> None:
         c = sqlite3.connect(self.spool_db, timeout=30)
+        if kind == "status":
+            # Only the newest jail snapshot matters. Keeping old ones would
+            # replay stale ban lists after an outage, one POST each.
+            c.execute("DELETE FROM outbox WHERE kind='status'")
         c.execute("INSERT INTO outbox(kind,payload,created) VALUES(?,?,?)",
                   (kind, json.dumps(payload, separators=(",", ":")), time.time()))
         c.execute("DELETE FROM outbox WHERE id <= (SELECT MAX(id) FROM outbox) - ?",
@@ -135,15 +142,23 @@ def write_state(cfg: Cfg, inode: int, offset: int) -> None:
 
 
 # ------------------------------------------------------------------ log reading
-def parse_chunk(raw: bytes):
-    """Return (events, consumed_offset) for a raw log chunk."""
-    text = raw.decode("utf-8", "replace")
+def parse_chunk(raw: bytes, strict_partial: bool = True):
+    """Return (events, consumed_offset) for a raw log chunk.
+
+    Lines are split on b"\\n" only and offsets are counted in raw bytes.
+    str.splitlines() also splits on \\x0c, \\x1c, \\u2028 ... and re-encoding
+    after errors="replace" changes byte lengths; either one can wedge the
+    tailer on a single odd log line (attacker-controlled text reaches the
+    fail2ban log, e.g. ssh usernames).
+    """
+    parts = raw.split(b"\n")
+    tail = parts.pop()                  # bytes after the last \n (partial line)
     events, consumed = [], 0
-    for line in text.splitlines(keepends=True):
-        if not line.endswith("\n"):
-            break                       # partial line: do not advance past it
-        consumed += len(line.encode("utf-8", "replace"))
-        m = LOG_RE.match(line.rstrip("\n"))
+    for i, part in enumerate(parts + ([tail] if tail and not strict_partial else [])):
+        if i < len(parts):
+            consumed += len(part) + 1
+        line = part.decode("utf-8", "replace").rstrip("\r")
+        m = LOG_RE.match(line)
         if not m:
             continue
         g = m.groupdict()
@@ -327,15 +342,18 @@ def run(cfg: Cfg) -> None:
                 cfg.spool("events", {"events": batch})
 
             sent = flush_spool(cfg)
-            if sent:
+            remaining = cfg.spool_size()
+            if remaining == 0:
                 backoff = 0
+            else:
+                backoff = min(backoff + 1, 12)
             ban_now = sum(s.get("currently_banned") or 0 for s in statuses)
             log(f"jails={len(jails)} banned={ban_now} sent={sent} "
-                f"spool={cfg.spool_size()}")
+                f"spool={remaining}")
         except Exception as e:                # never die: log and keep going
+            backoff = min(backoff + 1, 12)
             log(f"loop error: {type(e).__name__}: {e}")
         time.sleep(cfg.interval + min(backoff * 5, 60))
-        backoff = min(backoff + 1, 12)
 
 
 def backfill_all(cfg: Cfg) -> int:
@@ -354,7 +372,7 @@ def backfill_all(cfg: Cfg) -> int:
         except Exception as e:
             log(f"backfill skip {f}: {e}")
             continue
-        events, _ = parse_chunk(data)
+        events, _ = parse_chunk(data, strict_partial=False)
         if not events:
             log(f"backfill {f}: no events")
             continue
@@ -379,12 +397,30 @@ def backfill_all(cfg: Cfg) -> int:
     return sent
 
 
+def default_state_dir() -> str:
+    """New installs use STATE_DIR; keep using the legacy dir if it has a
+    spool/tail state and the new one does not, so no queued events are lost."""
+    def has_state(d):
+        return any(os.path.exists(os.path.join(d, f))
+                   for f in ("spool.db", "tail.state"))
+    if not has_state(STATE_DIR) and has_state(LEGACY_STATE_DIR):
+        return LEGACY_STATE_DIR
+    return STATE_DIR
+
+
 def main() -> int:
+    env = os.environ.get
     ap = argparse.ArgumentParser(description="f2b push agent")
-    ap.add_argument("--central", required=True, help="https://central-origin")
-    ap.add_argument("--node", required=True, help="node id, e.g. server-01")
-    ap.add_argument("--key", required=True, help="ingest API key")
-    ap.add_argument("--state-dir", default="/var/lib/f2b-agent")
+    ap.add_argument("--central", default=env("F2B_CENTRAL"),
+                    help="https://central-origin (default: $F2B_CENTRAL)")
+    ap.add_argument("--node", default=env("F2B_NODE"),
+                    help="node id, e.g. server-01 (default: $F2B_NODE)")
+    # Prefer $F2B_INGEST_KEY: argv is world-readable via ps / /proc/*/cmdline.
+    ap.add_argument("--key", default=env("F2B_INGEST_KEY"),
+                    help="ingest API key (default: $F2B_INGEST_KEY, preferred)")
+    ap.add_argument("--state-dir", default=None,
+                    help=f"default {STATE_DIR} (or legacy {LEGACY_STATE_DIR} "
+                         "if it still holds state)")
     ap.add_argument("--log", default="/var/log/fail2ban.log")
     ap.add_argument("--jails", default="", help="comma list; empty = auto-detect")
     ap.add_argument("--interval", type=int, default=20)
@@ -393,6 +429,13 @@ def main() -> int:
     ap.add_argument("--backfill-all", action="store_true",
                     help="push all rotated logs on disk, then exit")
     a = ap.parse_args()
+    missing = [n for n in ("central", "node", "key") if not getattr(a, n)]
+    if missing:
+        ap.error("missing: " + ", ".join(
+            f"--{n} (or $F2B_{'INGEST_KEY' if n == 'key' else n.upper()})"
+            for n in missing))
+    if not a.state_dir:
+        a.state_dir = default_state_dir()
     cfg = Cfg(a)
     if a.backfill_all:
         return 0 if backfill_all(cfg) >= 0 else 1

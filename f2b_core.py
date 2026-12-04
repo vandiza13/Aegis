@@ -6,7 +6,10 @@ import threading
 import time
 from datetime import datetime, timezone
 
-APP_DIR = os.environ.get("F2B_APP_DIR", "/opt/f2b-dashboard")
+# Default to the directory this file lives in, so a checkout at /opt/aegis (as
+# documented in the README and the systemd unit) works without extra config.
+APP_DIR = os.environ.get("F2B_APP_DIR",
+                         os.path.dirname(os.path.abspath(__file__)))
 DATA_DIR = os.path.join(APP_DIR, "data")
 DB_PATH = os.environ.get("F2B_DB", os.path.join(DATA_DIR, "f2b.db"))
 MMDB_PATH = os.environ.get("F2B_MMDB", os.path.join(DATA_DIR, "dbip-city-lite.mmdb"))
@@ -15,6 +18,7 @@ F2B_LOG = os.environ.get("F2B_LOG", "/var/log/fail2ban.log")
 # local node identity
 LOCAL_NODE = os.environ.get("F2B_NODE", "central")
 HOST_LABEL = os.environ.get("F2B_HOST_LABEL", "AEGIS Central")
+STARTED_AT = int(time.time())
 
 # Public IP of each node, used to place the attack-arc target on the map.
 # Configure with F2B_NODE_IPS="node:ip,node:ip" — never hardcode your own
@@ -42,6 +46,13 @@ ENGINE = os.environ.get("F2B_ENGINE", "default")
 # not be added to the auth counts, otherwise every repeat is counted twice.
 ROLLUP_GROUPS = {"recidive"}
 
+
+def no_rollup(alias: str = "") -> str:
+    """SQL fragment that drops roll-up groups from aggregate counts."""
+    col = (alias + "." if alias else "") + "group_name"
+    groups = ",".join("'" + g.replace("'", "''") + "'" for g in sorted(ROLLUP_GROUPS))
+    return f" AND COALESCE({col},'') NOT IN ({groups})"
+
 _tls = threading.local()
 
 
@@ -58,6 +69,7 @@ def db():
 
 
 def init_db():
+    os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
     c = db()
     c.executescript("""
         CREATE TABLE IF NOT EXISTS events(
@@ -147,6 +159,11 @@ def reader():
                 _reader_failed = True
                 print(f"[geo] mmdb open failed: {e}")
         return _reader
+
+
+def geo_ok() -> bool:
+    """True when the GeoIP database is usable. Read live, not at import time."""
+    return reader() is not None
 
 
 def geo_lookup(ip):

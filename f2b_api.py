@@ -6,10 +6,13 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Query
 
-from f2b_core import (LOCAL_NODE, db, _reader_failed, tz_offset_hours)
+from f2b_core import (LOCAL_NODE, db, no_rollup, tz_offset_hours)
 import f2b_core
 
 router = APIRouter()
+
+# recidive re-bans an IP another jail already banned: keep it out of totals
+NR = no_rollup()
 
 
 def _node_filter(node):
@@ -71,15 +74,15 @@ def stats(hours: int = 24, node: str = None):
         def one(sql, args=None):
             return c.execute(sql, args or []).fetchone()[0]
 
-        tot_ban = one("SELECT COUNT(*) FROM events WHERE action='Ban'" + nf, nargs)
-        tot_found = one("SELECT COUNT(*) FROM events WHERE action='Found'" + nf, nargs)
+        tot_ban = one("SELECT COUNT(*) FROM events WHERE action='Ban'" + NR + nf, nargs)
+        tot_found = one("SELECT COUNT(*) FROM events WHERE action='Found'" + NR + nf, nargs)
         win_ban = one("SELECT COUNT(*) FROM events WHERE action='Ban' AND epoch>=?"
-                      + nf, [since] + nargs)
-        uniq = one("SELECT COUNT(DISTINCT ip) FROM events WHERE action='Ban'" + nf, nargs)
+                      + NR + nf, [since] + nargs)
+        uniq = one("SELECT COUNT(DISTINCT ip) FROM events WHERE action='Ban'" + NR + nf, nargs)
         cur = one("SELECT COUNT(*) FROM banned WHERE 1=1" + nf, nargs)
-        cc = rows = c.execute(
+        cc = c.execute(
             "SELECT cc, country, COUNT(*) n FROM events WHERE action='Ban'"
-            " AND epoch>=? AND cc IS NOT NULL" + nf +
+            " AND epoch>=? AND cc IS NOT NULL" + NR + nf +
             " GROUP BY cc ORDER BY n DESC LIMIT 12", [since] + nargs).fetchall()
         jails = c.execute(
             "SELECT node, jail, group_name, COUNT(*) n FROM events"
@@ -87,7 +90,7 @@ def stats(hours: int = 24, node: str = None):
             " GROUP BY node, jail ORDER BY n DESC", [since] + nargs).fetchall()
         per_node = c.execute(
             "SELECT node, COUNT(*) n, COUNT(DISTINCT ip) u FROM events"
-            " WHERE action='Ban' AND epoch>=?" + nf + " GROUP BY node",
+            " WHERE action='Ban' AND epoch>=?" + NR + nf + " GROUP BY node",
             [since] + nargs).fetchall()
         shown = c.execute(
             "SELECT node, jail, action, ip, ts, epoch FROM events"
@@ -118,7 +121,8 @@ def stats(hours: int = 24, node: str = None):
         "latest": [dict(r) for r in shown],
         "f2b_live": live,
         "tz_offset_h": tz_offset_hours(),
-        "geo_ok": not _reader_failed,
+        "geo_ok": f2b_core.geo_ok(),
+        "uptime_s": max(0, int(time.time()) - f2b_core.STARTED_AT),
         "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
 
@@ -149,14 +153,20 @@ def mapdata(hours: int = 24, node: str = None):
     with db() as c:
         rows = c.execute(
             "SELECT ip, node, MAX(epoch) last_seen, COUNT(*) hits, country, cc,"
-            " city, lat, lon FROM events WHERE action='Ban' AND epoch>=?"
-            " AND lat IS NOT NULL" + nf + " GROUP BY ip ORDER BY last_seen DESC"
+            " city, lat, lon, group_name,"
+            " GROUP_CONCAT(DISTINCT jail) jails,"
+            " GROUP_CONCAT(DISTINCT node) nodes"
+            " FROM events WHERE action='Ban' AND epoch>=?"
+            " AND lat IS NOT NULL" + NR + nf + " GROUP BY ip ORDER BY last_seen DESC"
             " LIMIT 2000", [_since(hours)] + nargs).fetchall()
-        active = {r["ip"] for r in c.execute("SELECT ip FROM banned").fetchall()}
+        active = {r["ip"] for r in c.execute(
+            "SELECT ip FROM banned WHERE 1=1" + nf, nargs).fetchall()}
     out = []
     for r in rows:
         d = dict(r)
         d["active"] = d["ip"] in active
+        d["jails"] = sorted(x for x in (d.get("jails") or "").split(",") if x)
+        d["nodes"] = sorted(x for x in (d.get("nodes") or "").split(",") if x)
         out.append(d)
     return {"points": out, "window_hours": hours}
 
@@ -166,11 +176,11 @@ def topips(limit: int = 15, hours: int = 720, node: str = None):
     nf, nargs = _node_filter(node)
     with db() as c:
         found = c.execute(
-            "SELECT ip, MAX(node) node, COUNT(*) n FROM events WHERE epoch>=?" + nf +
+            "SELECT ip, MAX(node) node, COUNT(*) n FROM events WHERE epoch>=?" + NR + nf +
             " GROUP BY ip ORDER BY n DESC LIMIT ?",
             [_since(hours)] + nargs + [min(limit, 100)]).fetchall()
-        banned = {r["ip"]: r["epoch"] for r in
-                  c.execute("SELECT ip,epoch FROM banned").fetchall()}
+        banned = {r["ip"]: r["epoch"] for r in c.execute(
+            "SELECT ip,epoch FROM banned WHERE 1=1" + nf, nargs).fetchall()}
         geos = {r["ip"]: dict(r) for r in c.execute(
             "SELECT ip,country,cc,city,lat,lon FROM geo").fetchall()}
     return {"ips": [{**dict(r), "geo": geos.get(r["ip"], {}),
@@ -185,7 +195,7 @@ def history(hours: int = 24, bucket_min: int = 15, node: str = None):
     with db() as c:
         rows = c.execute(
             "SELECT epoch, action FROM events WHERE epoch>=?"
-            " AND action IN ('Ban','Found')" + nf, [since] + nargs).fetchall()
+            " AND action IN ('Ban','Found')" + NR + nf, [since] + nargs).fetchall()
     size = max(bucket_min, 1) * 60
     start = since - (since % size)
     n = (int(time.time()) - start) // size + 1
@@ -214,4 +224,5 @@ def banned(node: str = None):
 def health():
     return {"ok": True, "host": f2b_core.HOST_LABEL, "node": LOCAL_NODE,
             "engine": f2b_core.ENGINE, "tz_offset_h": tz_offset_hours(),
+            "uptime_s": max(0, int(time.time()) - f2b_core.STARTED_AT),
             "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
