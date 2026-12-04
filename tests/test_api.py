@@ -133,6 +133,19 @@ with TestClient(app) as cl:
                     p["web-03"]["online"] is False and p["web-03"]["score"] <= 65,
                     p["web-03"])
 
+    # ---- query bounds & geo cache hygiene ----------------------------------
+    h_big = cl.get("/api/history?hours=999999&bucket_min=1").json()
+    ok &= check("history caps extreme buckets safely",
+                1 <= len(h_big.get("series", [])) <= 505, len(h_big.get("series", [])))
+    f_neg = cl.get("/api/feed?limit=-1").json()
+    ok &= check("feed clamps negative limit to >=1 (not unlimited)",
+                len(f_neg.get("events", [])) <= 1, len(f_neg.get("events", [])))
+    s_neg = cl.get("/api/stats?hours=-5").json()
+    ok &= check("stats clamps negative hours to >=1", s_neg.get("window_hours") == 1, s_neg.get("window_hours"))
+    with f2b_core.db() as c:
+        geo_cnt = c.execute("SELECT COUNT(*) FROM geo").fetchone()[0]
+    ok &= check("missing mmdb & empty node IP do not poison geo table", geo_cnt == 0, geo_cnt)
+
 print()
 print("RESULT:", "ALL PASS" if ok else "FAILURES PRESENT")
 sys.exit(0 if ok else 1)

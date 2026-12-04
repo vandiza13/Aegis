@@ -116,9 +116,9 @@ class Tailer(threading.Thread):
             time.sleep(2)
 
     def pass_once(self):
-        st = os.stat(self.path)
-        start = self._rewind_if_needed(st)
         with open(self.path, "rb") as fh:
+            st = os.fstat(fh.fileno())
+            start = self._rewind_if_needed(st)
             fh.seek(start)
             chunk = fh.read()
         if not chunk:
@@ -126,7 +126,8 @@ class Tailer(threading.Thread):
             return 0
         events, consumed = parse_lines(chunk)
         self.offset, self.inode = start + consumed, st.st_ino
-        self.stats["lines"] += consumed > 0
+        if consumed > 0:
+            self.stats["lines"] += chunk[:consumed].count(b"\n")
         if not events:
             return 0
         local = [e for e in events if e.get("node") is None]
@@ -155,13 +156,18 @@ def backfill_rotated(node, path, publish=None):
     import gzip
     import glob
     out = {}
-    files = [path] + sorted(glob.glob(path + ".[0-9]"),
-                            key=lambda p: int(p.rsplit(".", 1)[1])) + \
-            sorted(glob.glob(path + ".[0-9].gz"),
-                   key=lambda p: int(p.rsplit(".", 2)[1]))
+    rot_re = re.compile(r"\.(\d+)(?:\.gz)?$")
+    rotated = []
+    for p in glob.glob(path + ".*"):
+        m = rot_re.search(p)
+        if m:
+            rotated.append((int(m.group(1)), p))
+    files = [path] + [p for _, p in sorted(rotated)]
     for f in files:
         try:
-            data = gzip.open(f, "rb").read() if f.endswith(".gz") else open(f, "rb").read()
+            opener = gzip.open if f.endswith(".gz") else open
+            with opener(f, "rb") as fh:
+                data = fh.read()
         except Exception as e:
             out[f] = f"error: {e}"
             continue

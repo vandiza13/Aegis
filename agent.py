@@ -177,26 +177,25 @@ def parse_chunk(raw: bytes, strict_partial: bool = True):
 def collect_events(cfg: Cfg):
     """Read whatever is new in the log. Returns a list of event dicts."""
     try:
-        st = os.stat(cfg.log_path)
-    except FileNotFoundError:
-        return []
-    inode, offset = read_state(cfg)
-    rotated = inode is not None and inode != st.st_ino
-    truncated = st.st_size < offset
-    first_run = inode is None
-
-    if first_run:
-        offset = max(0, st.st_size - cfg.backfill)
-        log(f"first run: backfilling last {st.st_size - offset} bytes")
-    elif rotated or truncated:
-        log(f"rotation/truncation detected (inode {inode}->{st.st_ino}, "
-            f"size {st.st_size} vs offset {offset}) — restarting from head")
-        offset = 0
-
-    try:
         with open(cfg.log_path, "rb") as fh:
+            st = os.fstat(fh.fileno())
+            inode, offset = read_state(cfg)
+            rotated = inode is not None and inode != st.st_ino
+            truncated = st.st_size < offset
+            first_run = inode is None
+
+            if first_run:
+                offset = max(0, st.st_size - cfg.backfill)
+                log(f"first run: backfilling last {st.st_size - offset} bytes")
+            elif rotated or truncated:
+                log(f"rotation/truncation detected (inode {inode}->{st.st_ino}, "
+                    f"size {st.st_size} vs offset {offset}) — restarting from head")
+                offset = 0
+
             fh.seek(offset)
             chunk = fh.read()
+    except FileNotFoundError:
+        return []
     except OSError as e:
         log(f"read error: {e}")
         return []
@@ -361,14 +360,19 @@ def backfill_all(cfg: Cfg) -> int:
     import glob
     import gzip
     path = cfg.log_path
-    files = [path] + sorted(glob.glob(path + ".[0-9]"),
-                            key=lambda p: int(p.rsplit(".", 1)[1])) + \
-            sorted(glob.glob(path + ".[0-9].gz"),
-                   key=lambda p: int(p.rsplit(".", 2)[1]))
+    rot_re = re.compile(r"\.(\d+)(?:\.gz)?$")
+    rotated = []
+    for p in glob.glob(path + ".*"):
+        m = rot_re.search(p)
+        if m:
+            rotated.append((int(m.group(1)), p))
+    files = [path] + [p for _, p in sorted(rotated)]
     total, sent = 0, 0
     for f in files:
         try:
-            data = gzip.open(f, "rb").read() if f.endswith(".gz") else open(f, "rb").read()
+            opener = gzip.open if f.endswith(".gz") else open
+            with opener(f, "rb") as fh:
+                data = fh.read()
         except Exception as e:
             log(f"backfill skip {f}: {e}")
             continue

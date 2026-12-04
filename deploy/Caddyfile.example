@@ -19,7 +19,9 @@ aegis.example.com {
 		}
 	}
 
-	# everything else — browsers, behind basic_auth
+	# everything else — browsers
+	# If you enabled built-in AEGIS login (F2B_AUTH_PASSWORD_HASH in aegis.env),
+	# you can remove the basic_auth block below and let /login handle auth.
 	handle {
 		basic_auth {
 			admin <PASTE_BCRYPT_HASH_HERE>

@@ -829,6 +829,9 @@ footer b{color:var(--txt)}
   </select>
   <button class="btn" id="pauseBtn" title="Pause live stream (Space)">❚❚ PAUSE</button>
   <button class="btn" id="fsBtn" title="Fullscreen (F)">⛶</button>
+  <button class="btn" id="logoutBtn" title="Sign out" style="display:none">
+    <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+  </button>
   <div class="clock mono"><span id="clock">--:--:--</span><small id="date">—</small></div>
 </header>
 
@@ -1861,7 +1864,10 @@ function renderChart(series){
 }
 
 /* ======================== FLEET NODES ======================== */
-const J = p => fetch(p).then(r=>r.json());
+const J = p => fetch(p).then(r=>{
+  if(r.status===401){ location.replace('/login'); throw new Error('unauthorized'); }
+  return r.json();
+});
 function renderNodes(nodes){
   NODES=nodes||[];
   const strip=$('nodestrip');
@@ -2125,18 +2131,33 @@ async function openDrawer(ip){
 }
 
 /* ======================== MAIN DATA LOADER ======================== */
+function feedUrl(){
+  const base = feedAction==='Found' ? '/api/feed?limit=150&action=Found' : '/api/feed?limit=150';
+  return nq(base);
+}
+async function loadFeed(){
+  try{
+    const feed = await J(feedUrl());
+    lastEvents = (feed.events||[]).slice().reverse();
+    renderFeedList();
+    if(feedAction!=='Found') buildTicker();
+  }catch(_){}
+}
 async function loadAll(){
   const h=win;
-  const [stats,mapd,feed,hist,banned,topip,nd,post,hm,atk,trn]=await Promise.all([
-    J(nq(`/api/stats?hours=${h}`)), J(nq(`/api/map?hours=${h}`)),
-    J(nq('/api/feed?limit=150')),
-    J(nq(`/api/history?hours=${h}&bucket_min=${h<=6?15:h<=24?60:240}`)),
-    J(nq('/api/banned')), J(nq(`/api/top-ips?limit=15&hours=${h}`)),
-    J('/api/nodes'), J('/api/posture?hours=' + h),
-    J('/api/heatmap?days=7' + (node==='all'?'':'&node='+encodeURIComponent(node))),
-    J(nq('/api/attackers?limit=12&hours=720')),
-    J(nq(`/api/trend?hours=${h}`))
-  ]);
+  let stats,mapd,feed,hist,banned,topip,nd,post,hm,atk,trn;
+  try{
+    [stats,mapd,feed,hist,banned,topip,nd,post,hm,atk,trn]=await Promise.all([
+      J(nq(`/api/stats?hours=${h}`)), J(nq(`/api/map?hours=${h}`)),
+      J(feedUrl()),
+      J(nq(`/api/history?hours=${h}&bucket_min=${h<=6?15:h<=24?60:240}`)),
+      J(nq('/api/banned')), J(nq(`/api/top-ips?limit=15&hours=${h}`)),
+      J('/api/nodes'), J('/api/posture?hours=' + h),
+      J('/api/heatmap?days=7' + (node==='all'?'':'&node='+encodeURIComponent(node))),
+      J(nq('/api/attackers?limit=12&hours=720')),
+      J(nq(`/api/trend?hours=${h}`))
+    ]);
+  }catch(_){ return; }
 
   MAP_PTS = mapd.points || [];
   BANNED_LIST = banned.banned || [];
@@ -2197,8 +2218,9 @@ async function loadAll(){
     el.onclick=()=>setCountryFilter(el.dataset.cc, el.dataset.name);
   });
 
-  const last=(hist.series||[]).slice(-2).reduce((a,s)=>a+s.Found+s.Ban,0);
-  $('rateLbl').textContent=`${last}/15M`;
+  const bm = hist.bucket_min || 15;
+  const last=(hist.series||[]).slice(-1).reduce((a,s)=>a+s.Found+s.Ban,0);
+  $('rateLbl').textContent = bm>=60 ? `${last}/${Math.round(bm/60)}H` : `${last}/${bm}M`;
   updateThreatLevel(stats, last);
   const td=trn.total_delta_pct;
   $('tlInfo').innerHTML=`found vs banned · <span class="delta ${pctCls(td)}">${pctTxt(td)}</span> vs prev window`;
@@ -2236,6 +2258,13 @@ function applyTheme(name){
   document.documentElement.setAttribute('data-theme', name);
   syncBasemap();
   renderMap();
+  if(selectedIp){
+    const p=MAP_PTS.find(x=>x.ip===selectedIp);
+    if(p) drawFocusForActor(p, false);
+  }else if(selectedNode){
+    const n=NODES.find(x=>x.node===selectedNode);
+    if(n) drawFocusForNode(n);
+  }
   if(LAST_SERIES.length) renderChart(LAST_SERIES);
   if(LAST_HM) renderHeatmap(LAST_HM);
   drawSparks();
@@ -2247,10 +2276,16 @@ $('themeSel').onchange=e=>applyTheme(e.target.value);
 function connect(){
   const es=new EventSource('/api/stream');
   es.onopen =()=>{$('dot').className='pulse';$('liveWrap').classList.remove('off');$('lbl').textContent='LIVE';};
-  es.onerror=()=>{$('dot').className='pulse off';$('liveWrap').classList.add('off');$('lbl').textContent='RECONNECTING';};
+  es.onerror=()=>{
+    $('dot').className='pulse off';$('liveWrap').classList.add('off');$('lbl').textContent='RECONNECTING';
+    fetch('/api/auth/me').then(r=>r.json()).then(a=>{
+      if(a.auth_enabled && !a.authenticated){ es.close(); location.replace('/login'); }
+    }).catch(()=>{});
+  };
   es.onmessage=ev=>{
     if(paused) return;
-    const m=JSON.parse(ev.data);
+    let m;
+    try{ m=JSON.parse(ev.data); }catch(_){ return; }
     if(m.type==='event'){
       if(!nodeOk(m.data)) return;
       pushFeed(m.data);
@@ -2440,9 +2475,11 @@ setInterval(()=>{ syncMapOverlay(); fitMinZoom(); }, 800);
 
 $('feedTabs').querySelectorAll('button').forEach(b=>{
   b.onclick=()=>{
+    const prev=feedAction;
     feedAction=b.dataset.fa;
     $('feedTabs').querySelectorAll('button').forEach(x=>x.classList.toggle('on', x===b));
-    renderFeedList();
+    if(feedAction==='Found' || prev==='Found'){ loadFeed(); }
+    else { renderFeedList(); }
   };
 });
 $('feedSearch').oninput=e=>{ feedQuery=e.target.value; renderFeedList(); };
@@ -2490,6 +2527,20 @@ function tickClock(){
   $('date').textContent=d.toLocaleDateString('id-ID',{weekday:'short',day:'2-digit',month:'short',year:'numeric'}).toUpperCase();
 }
 tickClock(); setInterval(tickClock,1000);
+
+/* session status & logout control */
+fetch('/api/auth/me').then(r=>r.json()).then(a=>{
+  if(a.auth_enabled){
+    if(!a.authenticated){ location.replace('/login'); return; }
+    const b=$('logoutBtn');
+    b.style.display='inline-flex';
+    b.title=`Sign out (${a.user || 'operator'})`;
+    b.onclick=async ()=>{
+      await fetch('/api/auth/logout',{method:'POST'}).catch(()=>{});
+      location.replace('/login');
+    };
+  }
+}).catch(()=>{});
 
 loadAll(); connect(); setInterval(()=>{ if(!paused) loadAll(); }, 60000);
 </script>

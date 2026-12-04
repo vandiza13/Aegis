@@ -22,16 +22,57 @@ import time
 from datetime import datetime, timezone
 
 from fastapi import FastAPI, Header, HTTPException, Request
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi.responses import (HTMLResponse, JSONResponse, RedirectResponse,
+                               StreamingResponse)
 
+import f2b_auth
 import f2b_core
 from f2b_core import (APP_DIR, LOCAL_NODE, db, geo_lookup, init_db,
-                      insert_events, upsert_node)
+                      insert_events, tx, upsert_node)
 from f2b_api import router as api_router
 from f2b_insights import router as insights_router
 from f2b_tail import Tailer, group_of, parse_lines
 
-app = FastAPI(title="f2b-watch", docs_url=None, redoc_url=None)
+app = FastAPI(title="AEGIS", docs_url=None, redoc_url=None)
+
+_PUBLIC_PATHS = {
+    "/login", "/favicon.ico", "/api/health",
+    "/api/auth/login", "/api/auth/logout", "/api/auth/me",
+}
+
+
+def _client_ip(request: Request) -> str:
+    host = request.client.host if request.client else "unknown"
+    if host in ("127.0.0.1", "::1"):
+        xff = (request.headers.get("x-forwarded-for") or "").strip()
+        if xff:
+            # Use the rightmost hop appended by the trusted local reverse proxy
+            # so clients cannot spoof X-Forwarded-For to bypass rate limiting.
+            return xff.split(",")[-1].strip()
+    return host
+
+
+@app.middleware("http")
+async def session_guard(request: Request, call_next):
+    path = request.url.path
+    if (not f2b_auth.auth_enabled()
+            or path in _PUBLIC_PATHS
+            or path == "/api/ingest"
+            or path.startswith("/api/ingest/")):
+        return await call_next(request)
+    sess = f2b_auth.read_token(request.cookies.get(f2b_auth.COOKIE_NAME))
+    if not sess:
+        if path.startswith("/api/"):
+            return JSONResponse({"detail": "authentication required"},
+                                status_code=401,
+                                headers={"Cache-Control": "no-store"})
+        return RedirectResponse("/login", status_code=302,
+                                headers={"Cache-Control": "no-store"})
+    request.state.user = sess.get("u")
+    resp = await call_next(request)
+    if path == "/":
+        resp.headers["Cache-Control"] = "no-store"
+    return resp
 
 # --------------------------------------------------------------- SSE hub
 class Hub:
@@ -80,7 +121,6 @@ def f2b_jails() -> list:
     try:
         p = subprocess.run(["fail2ban-client", "status"],
                            capture_output=True, text=True, timeout=10)
-        import re
         m = re.search(r"Jail list:\s*(.*)", p.stdout or "")
         if m:
             return [j.strip() for j in m.group(1).split(",") if j.strip()]
@@ -90,7 +130,6 @@ def f2b_jails() -> list:
 
 
 def f2b_status(jail):
-    import re
     try:
         p = subprocess.run(["fail2ban-client", "status", jail],
                            capture_output=True, text=True, timeout=10)
@@ -116,10 +155,10 @@ def f2b_status(jail):
 
 
 def sync_local():
-    """Refresh this node's live jail snapshot + currently-banned set."""
+    """Refresh this node's live jail snapshot + currently-banned set atomically."""
     jails = f2b_jails()
     statuses = [f2b_status(j) for j in jails]
-    with db() as c:
+    with tx() as c:
         c.execute("DELETE FROM banned WHERE node=?", (LOCAL_NODE,))
         now = int(time.time())
         n = 0
@@ -228,7 +267,7 @@ def _payload_node(payload: dict, allowed_node: str) -> str:
 
 
 def _replace_banned(node: str, statuses: list) -> None:
-    with db() as c:
+    with tx() as c:
         c.execute("DELETE FROM banned WHERE node=?", (node,))
         now = int(time.time())
         for s in statuses:
@@ -329,10 +368,85 @@ async def stream(request: Request):
 FAVICON_SVG = (
     "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'>"
     "<path d='M16 2 4 7v9c0 6.8 4.9 11.8 12 14 7.1-2.2 12-7.2 12-14V7L16 2z'"
-    " fill='#05080f' stroke='#22d3ee' stroke-width='2' stroke-linejoin='round'/>"
-    "<path d='M10.5 16.2l4.1 4.1 7-8.2' fill='none' stroke='#22d3ee'"
+    " fill='#0a0b0d' stroke='#f97316' stroke-width='2.2' stroke-linejoin='round'/>"
+    "<path d='M10.5 16.2l4.1 4.1 7-8.2' fill='none' stroke='#f97316'"
     " stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'/></svg>"
 )
+
+
+# --------------------------------------------------------------- browser auth
+@app.get("/login", response_class=HTMLResponse)
+async def login_page(request: Request):
+    if not f2b_auth.auth_enabled():
+        return RedirectResponse("/", status_code=302)
+    if f2b_auth.read_token(request.cookies.get(f2b_auth.COOKIE_NAME)):
+        return RedirectResponse("/", status_code=302)
+    with open(os.path.join(APP_DIR, "static", "login.html"), encoding="utf-8") as fh:
+        return HTMLResponse(fh.read(), headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/auth/me")
+async def auth_me(request: Request):
+    enabled = f2b_auth.auth_enabled()
+    sess = f2b_auth.read_token(request.cookies.get(f2b_auth.COOKIE_NAME)) if enabled else None
+    return {
+        "auth_enabled": enabled,
+        "authenticated": (not enabled) or bool(sess),
+        "user": sess.get("u") if sess else None,
+        "host": f2b_core.HOST_LABEL,
+    }
+
+
+@app.post("/api/auth/login")
+async def auth_login(payload: dict, request: Request):
+    if not f2b_auth.auth_enabled():
+        return {"ok": True, "auth_enabled": False}
+    ip = _client_ip(request)
+    retry = f2b_auth.check_rate_limit(ip)
+    if retry:
+        return JSONResponse(
+            {"detail": f"Too many failed attempts. Try again in {retry}s.",
+             "retry_after": retry},
+            status_code=429,
+            headers={"Retry-After": str(retry), "Cache-Control": "no-store"},
+        )
+    username = str(payload.get("username") or "").strip()
+    password = str(payload.get("password") or "")
+    ok = await asyncio.to_thread(f2b_auth.verify_credentials, username, password)
+    if not ok:
+        rem = f2b_auth.record_failure(ip)
+        msg = ("Invalid operator credentials"
+               + (f" ({rem} attempts remaining)" if rem else " — temporarily locked"))
+        return JSONResponse({"detail": msg, "remaining": rem},
+                            status_code=401,
+                            headers={"Cache-Control": "no-store"})
+    f2b_auth.clear_failures(ip)
+    token = f2b_auth.make_token(username)
+    resp = JSONResponse({"ok": True, "user": username},
+                        headers={"Cache-Control": "no-store"})
+    resp.set_cookie(
+        key=f2b_auth.COOKIE_NAME,
+        value=token,
+        max_age=f2b_auth.session_ttl(),
+        httponly=True,
+        samesite="lax",
+        secure=f2b_auth.cookie_secure(request),
+        path="/",
+    )
+    return resp
+
+
+@app.post("/api/auth/logout")
+async def auth_logout(request: Request):
+    resp = JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
+    resp.delete_cookie(
+        f2b_auth.COOKIE_NAME,
+        path="/",
+        httponly=True,
+        samesite="lax",
+        secure=f2b_auth.cookie_secure(request),
+    )
+    return resp
 
 
 @app.get("/favicon.ico")

@@ -36,6 +36,10 @@ central box, and a per-node API key that is rejected if it claims another node i
 | path | purpose |
 |---|---|
 | `GET /` | dashboard |
+| `GET /login` | operator login page (when `F2B_AUTH_PASSWORD*` is set) |
+| `POST /api/auth/login` | authenticate & issue `HttpOnly` signed session cookie |
+| `POST /api/auth/logout` | clear session cookie |
+| `GET /api/auth/me` | session & auth status |
 | `GET /api/stats` | totals, window counters, per-node, per-jail |
 | `GET /api/feed` | event feed (`action`, `node`, `ip` filters) |
 | `GET /api/map` | geo-located ban points |
@@ -72,6 +76,20 @@ sudo systemctl enable --now aegis-dashboard
 
 Then put Caddy in front: see `deploy/Caddyfile.example`. `/api/ingest*` **must** be
 routed outside `basic_auth`, or agents get 401.
+
+### Built-in SOC Login (recommended)
+
+Instead of browser `basic_auth` popups, you can enable the built-in `/login` page
+(`HttpOnly` HMAC-SHA256 signed cookies, PBKDF2-SHA256 password hashing, and 5-attempt
+brute-force rate limiting):
+
+```bash
+./venv/bin/python f2b_auth.py --hash   # prints F2B_AUTH_PASSWORD_HASH + F2B_SESSION_SECRET
+```
+
+Add the output to `/opt/aegis/aegis.env` (plus optional `F2B_AUTH_USER=admin`) and
+restart `aegis-dashboard`. Push agents (`/api/ingest*`) keep using `X-API-Key` and are
+never blocked by browser session auth.
 
 ## Install (agent, on each monitored node)
 

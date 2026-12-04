@@ -1,0 +1,307 @@
+<!DOCTYPE html>
+<html lang="id" data-theme="carbon">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sign In — AEGIS Threat Intelligence · By Vandiza Tech</title>
+<meta name="theme-color" content="#0a0b0d">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M16 2 4 7v9c0 6.8 4.9 11.8 12 14 7.1-2.2 12-7.2 12-14V7L16 2z' fill='%230a0b0d' stroke='%23f97316' stroke-width='2.2' stroke-linejoin='round'/%3E%3Cpath d='M10.5 16.2l4.1 4.1 7-8.2' fill='none' stroke='%23f97316' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+:root, html[data-theme="carbon"]{
+  --bg:#0a0b0d; --bg2:#0f1115; --surface:#131519; --surface2:#181b20; --surface3:#21252c;
+  --line:#242830; --line2:#353b47;
+  --txt:#f0f2f5; --txt2:#aeb5c0; --dim:#767e8c; --dimmer:#4f5663;
+  --acc:#f97316; --acc-hi:#fb923c; --acc-soft:rgba(249,115,22,.14); --acc-line:rgba(249,115,22,.42);
+  --ok:#22c55e; --ok-txt:#86efac; --ok-soft:rgba(34,197,94,.12); --ok-line:rgba(34,197,94,.28);
+  --crit:#e53935; --crit-txt:#fca5a5; --crit-soft:rgba(229,57,53,.14); --crit-line:rgba(229,57,53,.38);
+  --grid-dot:rgba(255,255,255,.04); --shadow:0 24px 64px rgba(0,0,0,.62);
+}
+html[data-theme="tungsten"]{
+  --bg:#0d0f11; --bg2:#121518; --surface:#161a1e; --surface2:#1c2127; --surface3:#252c34;
+  --line:#2b323b; --line2:#3d4652;
+  --txt:#ecefe9; --txt2:#a8b0a8; --dim:#76807c; --dimmer:#505957;
+  --acc:#d9a441; --acc-hi:#e8bc66; --acc-soft:rgba(217,164,65,.15); --acc-line:rgba(217,164,65,.45);
+  --ok:#3fb978; --ok-txt:#7ee2ac; --ok-soft:rgba(63,185,120,.13); --ok-line:rgba(63,185,120,.30);
+  --crit:#df4646; --crit-txt:#f8a5a5; --crit-soft:rgba(223,70,70,.14); --crit-line:rgba(223,70,70,.38);
+  --grid-dot:rgba(235,240,232,.035); --shadow:0 24px 64px rgba(0,0,0,.68);
+}
+html[data-theme="clinical"]{
+  --bg:#eceef2; --bg2:#f5f6f8; --surface:#ffffff; --surface2:#f7f8fa; --surface3:#ebedf2;
+  --line:#d8dde6; --line2:#b8c1cf;
+  --txt:#11161f; --txt2:#384252; --dim:#5e6a7d; --dimmer:#8792a3;
+  --acc:#d9480f; --acc-hi:#ea580c; --acc-soft:rgba(217,72,15,.11); --acc-line:rgba(217,72,15,.40);
+  --ok:#15803d; --ok-txt:#166534; --ok-soft:rgba(21,128,61,.10); --ok-line:rgba(21,128,61,.26);
+  --crit:#dc2626; --crit-txt:#b91c1c; --crit-soft:rgba(220,38,38,.10); --crit-line:rgba(220,38,38,.32);
+  --grid-dot:rgba(15,23,42,.05); --shadow:0 18px 48px rgba(15,23,42,.10);
+}
+
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%}
+body{
+  background:var(--bg);
+  color:var(--txt);
+  font:13px/1.5 'Inter',ui-sans-serif,system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;
+  display:grid;place-items:center;padding:20px;position:relative;overflow:hidden;
+  -webkit-font-smoothing:antialiased;
+}
+/* subtle tactical dot matrix + architectural crosshair axes */
+body::before{
+  content:'';position:fixed;inset:0;pointer-events:none;
+  background-image:radial-gradient(var(--grid-dot) 1px, transparent 1px);
+  background-size:22px 22px;
+}
+.axis-h,.axis-v{position:fixed;pointer-events:none;background:var(--line);opacity:.45}
+.axis-h{left:0;right:0;top:50%;height:1px}
+.axis-v{top:0;bottom:0;left:50%;width:1px}
+.mono{font-family:'JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+
+.gate{
+  width:100%;max-width:406px;position:relative;z-index:2;
+  background:var(--surface);border:1px solid var(--line2);border-radius:8px;
+  box-shadow:var(--shadow);overflow:hidden;
+}
+.gate::before{
+  content:'';position:absolute;top:0;left:0;right:0;height:2px;background:var(--acc);
+}
+.gate.shake{animation:shake .36s cubic-bezier(.36,.07,.19,.97)}
+@keyframes shake{
+  10%,90%{transform:translateX(-2px)}
+  20%,80%{transform:translateX(4px)}
+  30%,50%,70%{transform:translateX(-5px)}
+  40%,60%{transform:translateX(5px)}
+}
+
+.gate-top{
+  padding:22px 24px 18px;border-bottom:1px solid var(--line);background:var(--surface2);
+}
+.brand-row{display:flex;align-items:center;gap:12px}
+.shield{
+  width:38px;height:38px;border-radius:7px;display:grid;place-items:center;flex:0 0 auto;
+  background:var(--acc-soft);border:1px solid var(--acc-line);color:var(--acc);
+}
+.brand-title{display:flex;align-items:center;gap:7px;font-weight:800;font-size:19px;letter-spacing:2.4px;line-height:1.05}
+.soc-badge{
+  font-size:8.5px;letter-spacing:1px;font-weight:800;padding:2px 6px;border-radius:3px;
+  background:var(--acc-soft);border:1px solid var(--acc-line);color:var(--acc-hi);
+}
+.brand-sub{margin-top:4px;font-size:8.5px;font-weight:700;letter-spacing:1.2px;color:var(--dim)}
+.brand-sub span{font-weight:500;letter-spacing:.3px;color:var(--txt2);font-size:9px;opacity:.8}
+
+.meta-strip{
+  display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:15px;
+  padding:6px 9px;border-radius:5px;background:var(--bg2);border:1px solid var(--line);
+  font-size:9.5px;color:var(--dim);
+}
+.meta-status{display:inline-flex;align-items:center;gap:6px;font-weight:700;letter-spacing:.8px;color:var(--ok-txt)}
+.meta-status i{width:6px;height:6px;border-radius:50%;background:var(--ok)}
+.meta-host{font-weight:600;color:var(--txt2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+.gate-body{padding:20px 24px 22px}
+.field{margin-bottom:14px}
+.field label{
+  display:flex;justify-content:space-between;align-items:center;
+  font-size:9.5px;font-weight:800;letter-spacing:1.1px;text-transform:uppercase;
+  color:var(--dim);margin-bottom:6px;
+}
+.inp-wrap{position:relative;display:flex;align-items:center}
+.inp-wrap .ico{position:absolute;left:11px;color:var(--dimmer);pointer-events:none}
+.inp-wrap input{
+  width:100%;height:38px;padding:0 36px 0 34px;border-radius:5px;
+  background:var(--bg2);border:1px solid var(--line2);color:var(--txt);
+  font-size:13px;outline:none;transition:.15s;font-family:inherit;
+}
+.inp-wrap input::placeholder{color:var(--dimmer)}
+.inp-wrap input:focus{border-color:var(--acc);box-shadow:0 0 0 2px var(--acc-soft);background:var(--bg)}
+.pw-toggle{
+  position:absolute;right:8px;width:26px;height:26px;border:0;border-radius:4px;
+  background:transparent;color:var(--dim);cursor:pointer;display:grid;place-items:center;
+}
+.pw-toggle:hover{color:var(--txt);background:var(--surface3)}
+
+.alert{
+  display:none;align-items:flex-start;gap:8px;padding:9px 11px;border-radius:5px;
+  margin-bottom:14px;font-size:11.5px;line-height:1.4;
+  background:var(--crit-soft);border:1px solid var(--crit-line);color:var(--crit-txt);
+}
+.alert.on{display:flex}
+.alert svg{flex:0 0 auto;margin-top:1px}
+
+.submit{
+  width:100%;height:40px;border:1px solid var(--acc);border-radius:5px;
+  background:var(--acc);color:#fff;font-size:11.5px;font-weight:800;letter-spacing:1.2px;
+  text-transform:uppercase;cursor:pointer;transition:.15s;font-family:inherit;
+  display:inline-flex;align-items:center;justify-content:center;gap:8px;margin-top:4px;
+}
+.submit:hover:not(:disabled){background:var(--acc-hi);border-color:var(--acc-hi)}
+.submit:disabled{opacity:.65;cursor:not-allowed}
+.spin{
+  width:13px;height:13px;border-radius:50%;border:2px solid rgba(255,255,255,.35);
+  border-top-color:#fff;animation:sp .7s linear infinite;display:none;
+}
+.submit.loading .spin{display:inline-block}
+@keyframes sp{to{transform:rotate(360deg)}}
+
+.gate-foot{
+  padding:11px 24px;border-top:1px solid var(--line);background:var(--bg2);
+  display:flex;align-items:center;justify-content:space-between;gap:10px;
+  font-size:9.5px;color:var(--dim);
+}
+.theme-pills{display:inline-flex;gap:3px}
+.tpill{
+  background:transparent;border:1px solid transparent;color:var(--dim);
+  font-size:8.5px;font-weight:700;letter-spacing:.6px;padding:2px 6px;border-radius:3px;
+  cursor:pointer;font-family:inherit;
+}
+.tpill:hover{color:var(--txt)}
+.tpill.on{background:var(--surface2);border-color:var(--line2);color:var(--txt)}
+</style>
+</head>
+<body>
+<div class="axis-h"></div>
+<div class="axis-v"></div>
+
+<main class="gate" id="gate">
+  <div class="gate-top">
+    <div class="brand-row">
+      <div class="shield">
+        <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 2 4 5.5v6.5c0 5.3 3.4 9.5 8 11 4.6-1.5 8-5.7 8-11V5.5L12 2z"/>
+          <path d="m8.8 12.4 2.2 2.2 4.6-5.2"/>
+        </svg>
+      </div>
+      <div>
+        <div class="brand-title">AEGIS <span class="soc-badge">SOC</span></div>
+        <div class="brand-sub">THREAT INTELLIGENCE <span>· By Vandiza Tech</span></div>
+      </div>
+    </div>
+    <div class="meta-strip">
+      <span class="meta-status"><i></i>RESTRICTED CONSOLE</span>
+      <span class="meta-host mono" id="hostLbl">AEGIS Central</span>
+    </div>
+  </div>
+
+  <form class="gate-body" id="loginForm" autocomplete="on">
+    <div class="alert" id="errBox" role="alert">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+      <span id="errMsg"></span>
+    </div>
+
+    <div class="field">
+      <label for="uInp">Operator ID</label>
+      <div class="inp-wrap">
+        <svg class="ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+        <input id="uInp" name="username" type="text" class="mono" placeholder="admin" autocomplete="username" required autofocus>
+      </div>
+    </div>
+
+    <div class="field">
+      <label for="pInp">Passkey</label>
+      <div class="inp-wrap">
+        <svg class="ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+        <input id="pInp" name="password" type="password" placeholder="Enter operator passkey" autocomplete="current-password" required>
+        <button type="button" class="pw-toggle" id="pwEye" title="Show / hide passkey" aria-label="Toggle password visibility">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+        </button>
+      </div>
+    </div>
+
+    <button type="submit" class="submit" id="subBtn">
+      <span class="spin"></span>
+      <span id="subTxt">Authenticate →</span>
+    </button>
+  </form>
+
+  <div class="gate-foot">
+    <span>HttpOnly Signed Session · Rate-Limited</span>
+    <div class="theme-pills" id="themePills">
+      <button type="button" class="tpill" data-th="carbon">CARBON</button>
+      <button type="button" class="tpill" data-th="tungsten">TUNGSTEN</button>
+      <button type="button" class="tpill" data-th="clinical">LIGHT</button>
+    </div>
+  </div>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+
+function setTheme(name){
+  if(!['carbon','tungsten','clinical'].includes(name)) name='carbon';
+  document.documentElement.setAttribute('data-theme', name);
+  localStorage.setItem('aegis_theme', name);
+  document.querySelectorAll('.tpill').forEach(b=>b.classList.toggle('on', b.dataset.th===name));
+}
+setTheme(localStorage.getItem('aegis_theme') || 'carbon');
+document.querySelectorAll('.tpill').forEach(b=>b.onclick=()=>setTheme(b.dataset.th));
+
+/* Load host label & redirect immediately if already authenticated or auth disabled */
+fetch('/api/auth/me').then(r=>r.json()).then(d=>{
+  if(d.host) $('hostLbl').textContent = d.host;
+  if(!d.auth_enabled || d.authenticated) location.replace('/');
+}).catch(()=>{});
+
+$('pwEye').onclick=()=>{
+  const inp=$('pInp');
+  const show = inp.type === 'password';
+  inp.type = show ? 'text' : 'password';
+  $('pwEye').innerHTML = show
+    ? '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>'
+    : '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>';
+};
+
+let lockTimer=null;
+function showError(msg, retrySec=0){
+  clearInterval(lockTimer);
+  const box=$('errBox'), gate=$('gate');
+  box.classList.add('on');
+  gate.classList.remove('shake'); void gate.offsetWidth; gate.classList.add('shake');
+  if(retrySec > 0){
+    let s = retrySec;
+    $('subBtn').disabled = true;
+    const tick=()=>{
+      $('errMsg').textContent = `Too many failed attempts. Locked for ${s}s.`;
+      if(s <= 0){ clearInterval(lockTimer); $('subBtn').disabled = false; box.classList.remove('on'); }
+      s--;
+    };
+    tick();
+    lockTimer = setInterval(tick, 1000);
+  }else{
+    $('errMsg').textContent = msg;
+  }
+}
+
+$('loginForm').onsubmit = async e => {
+  e.preventDefault();
+  $('errBox').classList.remove('on');
+  const btn=$('subBtn');
+  btn.disabled = true; btn.classList.add('loading'); $('subTxt').textContent='Verifying…';
+  try{
+    const res = await fetch('/api/auth/login', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({username: $('uInp').value.trim(), password: $('pInp').value})
+    });
+    const data = await res.json().catch(()=>({}));
+    if(res.ok && data.ok){
+      $('subTxt').textContent = 'Access Granted';
+      location.replace('/');
+      return;
+    }
+    btn.classList.remove('loading'); $('subTxt').textContent='Authenticate →';
+    if(res.status === 429){
+      showError(data.detail || 'Rate limited', data.retry_after || 60);
+    }else{
+      btn.disabled = false;
+      showError(data.detail || 'Authentication failed');
+      $('pInp').select();
+    }
+  }catch(_){
+    btn.disabled = false; btn.classList.remove('loading'); $('subTxt').textContent='Authenticate →';
+    showError('Unable to reach AEGIS server.');
+  }
+};
+</script>
+</body>
+</html>

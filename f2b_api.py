@@ -22,8 +22,12 @@ def _node_filter(node):
     return "", []
 
 
+def _clamp_hours(hours: int) -> int:
+    return max(1, min(int(hours), 8760))
+
+
 def _since(hours):
-    return int((datetime.now(timezone.utc) - timedelta(hours=hours)).timestamp())
+    return int((datetime.now(timezone.utc) - timedelta(hours=_clamp_hours(hours))).timestamp())
 
 
 @router.get("/api/nodes")
@@ -55,8 +59,9 @@ def nodes():
     # resolve where each node physically sits, so the UI can draw attack arcs
     ips = f2b_core.node_ips()
     for o in out:
+        nip = ips.get(o["node"], "")
         try:
-            g = f2b_core.geo_lookup(ips.get(o["node"], ""))
+            g = f2b_core.geo_lookup(nip) if nip else {}
         except Exception:
             g = {}
         o["lat"] = g.get("lat")
@@ -68,6 +73,7 @@ def nodes():
 
 @router.get("/api/stats")
 def stats(hours: int = 24, node: str = None):
+    hours = _clamp_hours(hours)
     nf, nargs = _node_filter(node)
     since = _since(hours)
     with db() as c:
@@ -141,7 +147,7 @@ def feed(limit: int = 150, action: str = None, node: str = None, ip: str = None)
         q += " AND ip=?"
         args.append(ip)
     q += nf + " ORDER BY id DESC LIMIT ?"
-    args += nargs + [min(limit, 1000)]
+    args += nargs + [max(1, min(limit, 1000))]
     with db() as c:
         rows = c.execute(q, args).fetchall()
     return {"events": [dict(r) for r in reversed(rows)], "node": node or "all"}
@@ -149,6 +155,7 @@ def feed(limit: int = 150, action: str = None, node: str = None, ip: str = None)
 
 @router.get("/api/map")
 def mapdata(hours: int = 24, node: str = None):
+    hours = _clamp_hours(hours)
     nf, nargs = _node_filter(node)
     with db() as c:
         rows = c.execute(
@@ -173,12 +180,13 @@ def mapdata(hours: int = 24, node: str = None):
 
 @router.get("/api/top-ips")
 def topips(limit: int = 15, hours: int = 720, node: str = None):
+    hours = _clamp_hours(hours)
     nf, nargs = _node_filter(node)
     with db() as c:
         found = c.execute(
             "SELECT ip, MAX(node) node, COUNT(*) n FROM events WHERE epoch>=?" + NR + nf +
             " GROUP BY ip ORDER BY n DESC LIMIT ?",
-            [_since(hours)] + nargs + [min(limit, 100)]).fetchall()
+            [_since(hours)] + nargs + [max(1, min(limit, 100))]).fetchall()
         banned = {r["ip"]: r["epoch"] for r in c.execute(
             "SELECT ip,epoch FROM banned WHERE 1=1" + nf, nargs).fetchall()}
         geos = {r["ip"]: dict(r) for r in c.execute(
@@ -190,28 +198,37 @@ def topips(limit: int = 15, hours: int = 720, node: str = None):
 
 @router.get("/api/history")
 def history(hours: int = 24, bucket_min: int = 15, node: str = None):
+    hours = _clamp_hours(hours)
+    bucket_min = max(1, min(bucket_min, 1440))
     nf, nargs = _node_filter(node)
     since = _since(hours)
     with db() as c:
         rows = c.execute(
             "SELECT epoch, action FROM events WHERE epoch>=?"
             " AND action IN ('Ban','Found')" + NR + nf, [since] + nargs).fetchall()
-    size = max(bucket_min, 1) * 60
+    # Cap total buckets at ~500 so extreme (hours, bucket_min) params cannot OOM.
+    min_size = max(60, (hours * 3600) // 500)
+    size = max(bucket_min * 60, min_size)
+    eff_bucket_min = max(1, size // 60)
     start = since - (since % size)
-    n = (int(time.time()) - start) // size + 1
+    n = max(0, (int(time.time()) - start) // size)
     buckets = {start + i * size: {"Ban": 0, "Found": 0} for i in range(n + 1)}
     for r in rows:
         k = start + ((r["epoch"] - start) // size) * size
         if k in buckets:
             buckets[k][r["action"]] += 1
-    return {"bucket_min": bucket_min, "series": [
-        {"t": datetime.fromtimestamp(k, tz=timezone.utc).strftime("%Y-%m-%d %H:%M"),
+    off_s = tz_offset_hours() * 3600
+    return {"bucket_min": eff_bucket_min, "series": [
+        {"t": datetime.fromtimestamp(k + off_s, tz=timezone.utc).strftime("%Y-%m-%d %H:%M"),
          **v} for k, v in sorted(buckets.items())]}
 
 
 @router.get("/api/banned")
 def banned(node: str = None):
-    nf, nargs = _node_filter(node)
+    if node and node not in ("all", "*"):
+        nf, nargs = " AND b.node=?", [node]
+    else:
+        nf, nargs = "", []
     with db() as c:
         rows = c.execute(
             "SELECT b.ip, b.node, b.since, g.country, g.cc, g.city, g.lat, g.lon"

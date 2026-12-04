@@ -4,6 +4,7 @@ import os
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 
 # Default to the directory this file lives in, so a checkout at /opt/aegis (as
@@ -68,6 +69,23 @@ def db():
     return conn
 
 
+@contextmanager
+def tx():
+    """Explicit IMMEDIATE transaction for atomic multi-statement writes."""
+    c = db()
+    if c.in_transaction:
+        yield c
+        return
+    c.execute("BEGIN IMMEDIATE")
+    try:
+        yield c
+        c.execute("COMMIT")
+    except BaseException:
+        if c.in_transaction:
+            c.execute("ROLLBACK")
+        raise
+
+
 def init_db():
     os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
     c = db()
@@ -98,13 +116,14 @@ def init_db():
     # banned becomes per-node: rebuild once if the old shape is found
     bcols = {r[1] for r in c.execute("PRAGMA table_info(banned)")}
     if "node" not in bcols:
+        safe_node = LOCAL_NODE.replace("'", "''")
         c.executescript("""
             ALTER TABLE banned RENAME TO banned_v1;
             CREATE TABLE banned(
               node TEXT, ip TEXT, since TEXT, epoch INTEGER,
               PRIMARY KEY(node, ip));
             INSERT INTO banned(node,ip,since,epoch)
-              SELECT '""" + LOCAL_NODE + """', ip, since, epoch FROM banned_v1;
+              SELECT '""" + safe_node + """', ip, since, epoch FROM banned_v1;
             DROP TABLE banned_v1;
         """)
     # dedupe key so replaying a log range is harmless. Milliseconds are part
@@ -167,51 +186,54 @@ def geo_ok() -> bool:
 
 
 def geo_lookup(ip):
-    with db() as c:
-        row = c.execute("SELECT country,cc,city,lat,lon FROM geo WHERE ip=?",
-                        (ip,)).fetchone()
+    out = {"country": None, "cc": None, "city": None, "lat": None, "lon": None}
+    if not ip:
+        return out
+    c = db()
+    row = c.execute("SELECT country,cc,city,lat,lon FROM geo WHERE ip=?",
+                    (ip,)).fetchone()
     if row:
         return dict(row)
     r = reader()
-    out = {"country": None, "cc": None, "city": None, "lat": None, "lon": None}
-    if r:
-        try:
-            d = r.get(ip)
-        except Exception:
-            d = None
-        if d:
-            country = d.get("country") or {}
-            if isinstance(country, dict):
-                out["cc"] = country.get("iso_code") or country.get("code")
-                names = country.get("names") or {}
-                out["country"] = names.get("en") if isinstance(names, dict) else None
-            else:
-                out["cc"] = country or d.get("country_code")
-                nm = d.get("country_name")
-                out["country"] = nm if isinstance(nm, str) else None
-            city = d.get("city")
-            if isinstance(city, dict):
-                cn = city.get("names") or {}
-                out["city"] = cn.get("en") if isinstance(cn, dict) else None
-            elif isinstance(city, str):
-                out["city"] = city
-            loc = d.get("location") or {}
-            if isinstance(loc, dict):
-                out["lat"] = loc.get("latitude")
-                out["lon"] = loc.get("longitude")
-    with db() as c:
-        c.execute("INSERT OR REPLACE INTO geo(ip,country,cc,city,lat,lon)"
-                  " VALUES(?,?,?,?,?,?)",
-                  (ip, out["country"], out["cc"], out["city"], out["lat"], out["lon"]))
+    if not r:
+        # Don't poison the geo cache with NULLs if MMDB isn't installed yet.
+        return out
+    try:
+        d = r.get(ip)
+    except Exception:
+        d = None
+    if d:
+        country = d.get("country") or {}
+        if isinstance(country, dict):
+            out["cc"] = country.get("iso_code") or country.get("code")
+            names = country.get("names") or {}
+            out["country"] = names.get("en") if isinstance(names, dict) else None
+        else:
+            out["cc"] = country or d.get("country_code")
+            nm = d.get("country_name")
+            out["country"] = nm if isinstance(nm, str) else None
+        city = d.get("city")
+        if isinstance(city, dict):
+            cn = city.get("names") or {}
+            out["city"] = cn.get("en") if isinstance(cn, dict) else None
+        elif isinstance(city, str):
+            out["city"] = city
+        loc = d.get("location") or {}
+        if isinstance(loc, dict):
+            out["lat"] = loc.get("latitude")
+            out["lon"] = loc.get("longitude")
+    c.execute("INSERT OR REPLACE INTO geo(ip,country,cc,city,lat,lon)"
+              " VALUES(?,?,?,?,?,?)",
+              (ip, out["country"], out["cc"], out["city"], out["lat"], out["lon"]))
     return out
 
 
 def insert_events(rows, node=None):
-    """Insert event dicts idempotently. Returns number of new rows."""
+    """Insert event dicts idempotently in a single atomic transaction."""
     if not rows:
         return 0
     new = 0
-    with db() as c:
+    with tx() as c:
         for r in rows:
             g = geo_lookup(r["ip"])
             grp = r.get("group_name") or r.get("group") or "auth"

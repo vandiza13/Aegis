@@ -14,8 +14,12 @@ NR = no_rollup()
 ROLLUP_SQL = no_rollup()[len(" AND "):]
 
 
+def _clamp_hours(hours: int) -> int:
+    return max(1, min(int(hours), 8760))
+
+
 def _since(hours):
-    return int((datetime.now(timezone.utc) - timedelta(hours=hours)).timestamp())
+    return int((datetime.now(timezone.utc) - timedelta(hours=_clamp_hours(hours))).timestamp())
 
 
 def _nf(node):
@@ -27,6 +31,7 @@ def _nf(node):
 @router.get("/api/attackers")
 def attackers(limit: int = 12, hours: int = 720, node: str = None):
     """Full offender profile: persistence, node spread, jail spread, escalation."""
+    hours = _clamp_hours(hours)
     nf, nargs = _nf(node)
     since = _since(hours)
     lim = min(max(limit, 1), 100)
@@ -78,6 +83,7 @@ def attackers(limit: int = 12, hours: int = 720, node: str = None):
 @router.get("/api/posture")
 def posture(hours: int = 24):
     """Per-node security posture: 0-100 score + contributing factors."""
+    hours = _clamp_hours(hours)
     since = _since(hours)
     prev = since - (hours * 3600)
     with db() as c:
@@ -156,6 +162,7 @@ def heatmap(days: int = 7, node: str = None):
 @router.get("/api/trend")
 def trend(hours: int = 24, node: str = None):
     """Current window vs the one before it: country + jail + volume deltas."""
+    hours = _clamp_hours(hours)
     nf, nargs = _nf(node)
     cur_s = _since(hours)
     old_s = cur_s - hours * 3600
