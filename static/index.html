@@ -544,6 +544,14 @@ html[data-theme="clinical"] .map-stealth .leaflet-tile-pane{filter:grayscale(1) 
 .insp-btn.primary{background:var(--acc);border-color:var(--acc);color:#fff}
 .insp-btn.primary:hover{background:var(--acc-hi);border-color:var(--acc-hi);color:#fff}
 
+/* Leaflet positions every marker with a transform and requires the icon element
+   itself to be out of flow. .mk-wrap and .node-beacon ARE that element (the
+   class is handed to the DivIcon), so their position:relative used to knock
+   every marker into document flow: each one shifted down by the height of all
+   markers before it, drifting further from its real coordinates the more
+   markers were on the map. Keep the contract, no matter what the classes say. */
+.leaflet-marker-pane > .leaflet-marker-icon{position:absolute}
+
 /* custom attacker & node map markers */
 .mk-wrap{position:relative;display:grid;place-items:center}
 .mk-core{border-radius:50%;border:1.5px solid rgba(255,255,255,.9);transition:transform .15s}
@@ -2404,31 +2412,12 @@ function toggleMapExpand(){
 }
 $('btnExpand').onclick=toggleMapExpand;
 
-/* Keep Leaflet's SVG overlay the same size as its container. If the panel is
-   resized after init and the overlay keeps its old dimensions, every marker and
-   arc is drawn at the wrong scale and spills outside the map. */
 let _mapResizeT=null, _mapRaf=null;
-/* Leaflet leaves its overlay SVG at the size measured during init. If the panel
-   settles to a smaller size afterwards, the overlay keeps stale dimensions and
-   everything drawn on it spills outside the map. Force the geometry to match. */
-function syncMapOverlay(){
-  const el=document.getElementById('map');
-  if(!el) return;
-  const w=el.clientWidth, h=el.clientHeight;
-  if(!w || !h) return;
-  el.querySelectorAll('.leaflet-overlay-pane svg').forEach(s=>{
-    if(s.getAttribute('width')!==String(w)) s.setAttribute('width', w);
-    if(s.getAttribute('height')!==String(h)) s.setAttribute('height', h);
-    s.style.width=w+'px';
-    s.style.height=h+'px';
-  });
-  el.querySelectorAll('.leaflet-overlay-pane canvas').forEach(c=>{
-    if(c.width!==w) c.width=w;
-    if(c.height!==h) c.height=h;
-    c.style.width=w+'px';
-    c.style.height=h+'px';
-  });
-}
+/* Do NOT resize Leaflet's overlay SVG by hand. Its renderer deliberately keeps a
+   padded viewBox (padding 0.1 -> 1.2x the map size) and sets width/height to that
+   same padded size; overriding width/height with the container size breaks the
+   viewBox ratio, so every arc and circle is drawn at 0.83 scale and offset. A
+   container resize must be handled with map.invalidateSize() only. */
 /* With noWrap there is exactly one world copy, so the world's pixel width must
    always be >= the panel width or the uncovered sides show ArcGIS
    "Map data not yet available" grey tiles. Raise minZoom to whatever fills. */
@@ -2451,10 +2440,8 @@ function _resizeMap(){
   _mapRaf=requestAnimationFrame(()=>{
     _mapRaf=null;
     fitMinZoom();                                       // before Leaflet reads
-    syncMapOverlay();
     try{ map.invalidateSize({animate:false,pan:false}); }catch(_){}
     try{ heatLayer._reset(); }catch(_){}
-    syncMapOverlay();                                   // after Leaflet writes
     fitMinZoom();                                       // re-assert after zoom clamp
   });
 }
@@ -2467,11 +2454,9 @@ window.addEventListener('load',()=>{ setTimeout(_resizeMap,0); setTimeout(_resiz
 document.addEventListener('DOMContentLoaded',()=>{ setTimeout(_resizeMap,0); });
 setTimeout(_resizeMap, 600);
 setTimeout(_resizeMap, 2000);
-/* Leaflet's own events always fire on the map, so hook them too. */
-try{ map.on('load resize moveend zoomend viewreset', syncMapOverlay); }catch(_){}
 /* Cheap self-heal: the panel can settle to its final size after every timer
-   above has already run. One query + attribute compare, no-op once in sync. */
-setInterval(()=>{ syncMapOverlay(); fitMinZoom(); }, 800);
+   above has already run. */
+setInterval(fitMinZoom, 800);
 
 $('feedTabs').querySelectorAll('button').forEach(b=>{
   b.onclick=()=>{
