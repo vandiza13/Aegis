@@ -350,7 +350,10 @@ async def favicon():
 @app.get("/", response_class=HTMLResponse)
 async def index():
     with open(os.path.join(APP_DIR, "static", "index.html"), encoding="utf-8") as fh:
-        return HTMLResponse(fh.read())
+        # no-store: the UI ships fixes often, and a heuristically cached page
+        # makes a fixed dashboard keep looking broken to the operator.
+        return HTMLResponse(fh.read(),
+                            headers={"Cache-Control": "no-store, must-revalidate"})
 
 
 @app.on_event("startup")

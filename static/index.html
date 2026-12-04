@@ -2394,16 +2394,33 @@ function syncMapOverlay(){
     c.style.height=h+'px';
   });
 }
+/* With noWrap there is exactly one world copy, so the world's pixel width must
+   always be >= the panel width or the uncovered sides show ArcGIS
+   "Map data not yet available" grey tiles. Raise minZoom to whatever fills. */
+function fitMinZoom(){
+  const el=document.getElementById('map');
+  if(!el) return;
+  const w=el.clientWidth, h=el.clientHeight;
+  if(!w || !h) return;
+  const need = Math.max(w, h) / 256;
+  const z = Math.max(2, Math.ceil(Math.log2(Math.max(need, 1))));
+  if(Math.abs((map.getMinZoom()||0) - z) > 0.001){
+    map.setMinZoom(z);
+  }
+  if(map.getZoom() < z) map.setZoom(z);
+}
 function _resizeMap(){
   // rAF coalescing, not a self-cancelling timer: a debounce driven by
   // ResizeObserver can starve forever when the observed box keeps changing.
   if(_mapRaf) return;
   _mapRaf=requestAnimationFrame(()=>{
     _mapRaf=null;
-    syncMapOverlay();                                   // before Leaflet reads
+    fitMinZoom();                                       // before Leaflet reads
+    syncMapOverlay();
     try{ map.invalidateSize({animate:false,pan:false}); }catch(_){}
     try{ heatLayer._reset(); }catch(_){}
     syncMapOverlay();                                   // after Leaflet writes
+    fitMinZoom();                                       // re-assert after zoom clamp
   });
 }
 if(window.ResizeObserver){
@@ -2419,7 +2436,7 @@ setTimeout(_resizeMap, 2000);
 try{ map.on('load resize moveend zoomend viewreset', syncMapOverlay); }catch(_){}
 /* Cheap self-heal: the panel can settle to its final size after every timer
    above has already run. One query + attribute compare, no-op once in sync. */
-setInterval(syncMapOverlay, 800);
+setInterval(()=>{ syncMapOverlay(); fitMinZoom(); }, 800);
 
 $('feedTabs').querySelectorAll('button').forEach(b=>{
   b.onclick=()=>{
