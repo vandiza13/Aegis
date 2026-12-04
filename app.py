@@ -27,6 +27,7 @@ from fastapi.responses import (HTMLResponse, JSONResponse, RedirectResponse,
 
 import f2b_auth
 import f2b_core
+import f2b_proxy
 from f2b_core import (APP_DIR, LOCAL_NODE, db, geo_lookup, init_db,
                       insert_events, tx, upsert_node)
 from f2b_api import router as api_router
@@ -42,14 +43,19 @@ _PUBLIC_PATHS = {
 
 
 def _client_ip(request: Request) -> str:
-    host = request.client.host if request.client else "unknown"
-    if host in ("127.0.0.1", "::1"):
-        xff = (request.headers.get("x-forwarded-for") or "").strip()
-        if xff:
-            # Use the rightmost hop appended by the trusted local reverse proxy
-            # so clients cannot spoof X-Forwarded-For to bypass rate limiting.
-            return xff.split(",")[-1].strip()
-    return host
+    """Address the login rate limiter buckets on.
+
+    The socket peer alone is wrong behind Cloudflare (every operator collapses
+    into one edge bucket), and blindly trusting proxy headers is wrong when the
+    origin is directly reachable (anyone can pick their own bucket). The
+    decision logic and the Cloudflare ranges live in f2b_proxy.
+    """
+    peer = request.client.host if request.client else "unknown"
+    return f2b_proxy.resolve_client_ip(
+        peer,
+        request.headers.get("x-forwarded-for"),
+        request.headers.get("cf-connecting-ip"),
+    )
 
 
 @app.middleware("http")
