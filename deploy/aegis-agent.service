@@ -1,0 +1,20 @@
+[Unit]
+# Push agent for a monitored node. Pushes fail2ban telemetry to the central
+# dashboard, so no inbound port and no SSH key on the dashboard side is needed.
+Description=AEGIS push agent (fail2ban telemetry -> central)
+After=network-online.target fail2ban.service
+Wants=network-online.target
+Requires=fail2ban.service
+
+[Service]
+Type=simple
+User=root
+EnvironmentFile=/opt/aegis-agent/agent.env
+ExecStart=/usr/bin/python3 /opt/aegis-agent/agent.py --central ${F2B_CENTRAL} --node ${F2B_NODE} --key ${F2B_INGEST_KEY} --interval 20
+Restart=always
+RestartSec=10
+StandardOutput=append:/var/log/aegis-agent.log
+StandardError=append:/var/log/aegis-agent.log
+
+[Install]
+WantedBy=multi-user.target

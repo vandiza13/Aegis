@@ -1,0 +1,308 @@
+#!/usr/bin/env python3
+"""f2b_dashboard v2 — multi-node fail2ban threat monitor.
+
+Central node tails its own log + polls its own jails, and accepts pushed
+telemetry from remote agents (/api/ingest) that need no inbound access.
+
+Env:
+  F2B_NODE          local node id            (default central)
+  F2B_HOST_LABEL    header label             (default AEGIS Central)
+  F2B_INGEST_KEYS   "node:key,node:key"      (empty = ingest disabled)
+"""
+import asyncio
+import json
+import os
+import subprocess
+import threading
+import time
+from datetime import datetime, timezone
+
+from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.responses import HTMLResponse, StreamingResponse
+
+import f2b_core
+from f2b_core import (APP_DIR, LOCAL_NODE, db, geo_lookup, init_db,
+                      insert_events, upsert_node)
+from f2b_api import router as api_router
+from f2b_insights import router as insights_router
+from f2b_tail import Tailer, group_of, parse_lines
+
+app = FastAPI(title="f2b-watch", docs_url=None, redoc_url=None)
+
+# --------------------------------------------------------------- SSE hub
+class Hub:
+    def __init__(self):
+        self.clients = set()
+        self.loop = None
+
+    def add(self):
+        q = asyncio.Queue(maxsize=2000)
+        self.clients.add(q)
+        return q
+
+    def drop(self, q):
+        self.clients.discard(q)
+
+    def publish(self, payload):
+        for q in list(self.clients):
+            try:
+                q.put_nowait(payload)
+            except asyncio.QueueFull:
+                pass
+
+
+hub = Hub()
+_loop = None
+
+
+def publish(payload):
+    """Thread-safe publish into the event loop."""
+    if _loop:
+        try:
+            asyncio.run_coroutine_threadsafe(_pub(payload), _loop)
+        except Exception:
+            pass
+
+
+async def _pub(payload):
+    hub.publish(payload)
+
+
+# --------------------------------------------------------------- local jails
+JAILS = ["sshd"]
+
+
+def f2b_jails() -> list:
+    try:
+        p = subprocess.run(["fail2ban-client", "status"],
+                           capture_output=True, text=True, timeout=10)
+        import re
+        m = re.search(r"Jail list:\s*(.*)", p.stdout or "")
+        if m:
+            return [j.strip() for j in m.group(1).split(",") if j.strip()]
+    except Exception:
+        pass
+    return JAILS
+
+
+def f2b_status(jail):
+    import re
+    try:
+        p = subprocess.run(["fail2ban-client", "status", jail],
+                           capture_output=True, text=True, timeout=10)
+        out = p.stdout or ""
+    except Exception as e:
+        return {"jail": jail, "error": str(e), "present": False}
+    if "Status for the jail" not in out:
+        return {"jail": jail, "present": False, "error": (p.stderr or out)[:200]}
+    res = {"jail": jail, "present": True, "currently_failed": None,
+           "total_failed": None, "currently_banned": None,
+           "total_banned": None, "banned_ips": []}
+    for key, pat in (("currently_failed", r"Currently failed:\s+(\d+)"),
+                     ("total_failed", r"Total failed:\s+(\d+)"),
+                     ("currently_banned", r"Currently banned:\s+(\d+)"),
+                     ("total_banned", r"Total banned:\s+(\d+)")):
+        m = re.search(pat, out)
+        if m:
+            res[key] = int(m.group(1))
+    m = re.search(r"Banned IP list:\s*(.*)", out)
+    if m and m.group(1).strip():
+        res["banned_ips"] = m.group(1).split()
+    return res
+
+
+def sync_local():
+    """Refresh this node's live jail snapshot + currently-banned set."""
+    jails = f2b_jails()
+    statuses = [f2b_status(j) for j in jails]
+    with db() as c:
+        c.execute("DELETE FROM banned WHERE node=?", (LOCAL_NODE,))
+        now = int(time.time())
+        n = 0
+        for s in statuses:
+            for ip in s.get("banned_ips", []):
+                row = c.execute(
+                    "SELECT MIN(epoch) FROM events WHERE ip=? AND action='Ban'"
+                    " AND node=?", (ip, LOCAL_NODE)).fetchone()
+                since = row[0] if row and row[0] else now
+                c.execute("INSERT OR REPLACE INTO banned(node,ip,since,epoch)"
+                          " VALUES(?,?,?,?)",
+                          (LOCAL_NODE, ip,
+                           datetime.fromtimestamp(since, tz=timezone.utc)
+                           .strftime("%Y-%m-%d %H:%M:%S"), since))
+                n += 1
+    upsert_node(LOCAL_NODE, os.uname().nodename, "builtin", jails,
+                json.dumps({"jails": statuses, "ts": int(time.time())},
+                           separators=(",", ":")))
+    return n
+
+
+# --------------------------------------------------------------- ingest auth
+def _keymap():
+    raw = os.environ.get("F2B_INGEST_KEYS", "")
+    out = {}
+    for part in raw.split(","):
+        part = part.strip()
+        if not part or ":" not in part:
+            continue
+        node, key = part.split(":", 1)
+        if key.strip():
+            out[key.strip()] = node.strip()
+    return out
+
+
+def require_key(x_api_key: str = Header(default=None), x_f2b_node: str = Header(default=None)):
+    km = _keymap()
+    if not km:
+        raise HTTPException(status_code=503, detail="ingest disabled (no keys configured)")
+    if not x_api_key or x_api_key not in km:
+        raise HTTPException(status_code=401, detail="bad ingest key")
+    return km[x_api_key]
+
+
+@app.post("/api/ingest")
+async def ingest(payload: dict, x_api_key: str = Header(default=None),
+                 x_f2b_node: str = Header(default=None)):
+    allowed_node = require_key(x_api_key, x_f2b_node)
+    node = (payload.get("node") or allowed_node).strip()
+    if node != allowed_node:
+        raise HTTPException(status_code=403, detail="key is not valid for this node")
+    events = payload.get("events") or []
+    clean = []
+    for e in events:
+        try:
+            clean.append({"ts": e["ts"], "epoch": int(e["epoch"]),
+                          "ms": int(e.get("ms") or 0),
+                          "jail": e["jail"], "action": e["action"],
+                          "ip": e["ip"],
+                          "group_name": e.get("group") or group_of(e["jail"]),
+                          "node": node})
+        except (KeyError, TypeError, ValueError):
+            continue
+    new = await asyncio.to_thread(insert_events, clean, node)
+    if new:
+        for e in clean[-100:]:
+            try:
+                payload = dict(e)
+                payload.update(await asyncio.to_thread(geo_lookup, e["ip"]))
+                publish({"type": "event", "data": payload})
+            except Exception:
+                pass
+    return {"ok": True, "node": node, "received": len(clean), "inserted": new}
+
+
+@app.post("/api/ingest/status")
+async def ingest_status(payload: dict, x_api_key: str = Header(default=None),
+                        x_f2b_node: str = Header(default=None)):
+    allowed_node = require_key(x_api_key, x_f2b_node)
+    node = (payload.get("node") or allowed_node).strip()
+    if node != allowed_node:
+        raise HTTPException(status_code=403, detail="key is not valid for this node")
+    jails = payload.get("jail_list") or []
+    statuses = payload.get("jails") or []
+    await asyncio.to_thread(upsert_node, node, payload.get("host") or node,
+                            payload.get("agent") or "agent", jails,
+                            json.dumps({"jails": statuses,
+                                        "spool": payload.get("spool")},
+                                       separators=(",", ":")))
+    with db() as c:
+        c.execute("DELETE FROM banned WHERE node=?", (node,))
+        now = int(time.time())
+        for s in statuses:
+            if not s.get("present"):
+                continue
+            for ip in s.get("banned_ips", []):
+                row = c.execute(
+                    "SELECT MIN(epoch) FROM events WHERE ip=? AND action='Ban'"
+                    " AND node=?", (ip, node)).fetchone()
+                since = row[0] if row and row[0] else now
+                c.execute("INSERT OR REPLACE INTO banned(node,ip,since,epoch)"
+                          " VALUES(?,?,?,?)",
+                          (node, ip,
+                           datetime.fromtimestamp(since, tz=timezone.utc)
+                           .strftime("%Y-%m-%d %H:%M:%S"), since))
+    publish({"type": "node", "data": {"node": node, "jails": statuses}})
+    return {"ok": True, "node": node, "jails": len(statuses)}
+
+
+app.include_router(api_router)
+app.include_router(insights_router)
+
+
+@app.get("/api/stream")
+async def stream(request: Request):
+    async def gen():
+        q = hub.add()
+        try:
+            yield ("data: " + json.dumps({"type": "hello", "data": {
+                "node": LOCAL_NODE, "host": f2b_core.HOST_LABEL}}) + "\n\n")
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    payload = await asyncio.wait_for(q.get(), timeout=15)
+                    yield f"data: {json.dumps(payload)}\n\n"
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+        finally:
+            hub.drop(q)
+    return StreamingResponse(gen(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache",
+                                      "X-Accel-Buffering": "no"})
+
+
+FAVICON_SVG = (
+    "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'>"
+    "<path d='M16 2 4 7v9c0 6.8 4.9 11.8 12 14 7.1-2.2 12-7.2 12-14V7L16 2z'"
+    " fill='#05080f' stroke='#22d3ee' stroke-width='2' stroke-linejoin='round'/>"
+    "<path d='M10.5 16.2l4.1 4.1 7-8.2' fill='none' stroke='#22d3ee'"
+    " stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'/></svg>"
+)
+
+
+@app.get("/favicon.ico")
+async def favicon():
+    """Serve the shield mark so browsers stop logging 404s."""
+    p = os.path.join(APP_DIR, "static", "favicon.ico")
+    if os.path.exists(p):
+        from fastapi.responses import FileResponse
+        return FileResponse(p)
+    from fastapi.responses import Response
+    return Response(content=FAVICON_SVG, media_type="image/svg+xml",
+                    headers={"Cache-Control": "public, max-age=86400"})
+
+
+@app.get("/", response_class=HTMLResponse)
+async def index():
+    with open(os.path.join(APP_DIR, "static", "index.html")) as fh:
+        return HTMLResponse(fh.read())
+
+
+@app.on_event("startup")
+async def startup():
+    global _loop
+    _loop = asyncio.get_running_loop()
+    hub.loop = _loop
+    init_db()
+    tailer = Tailer(LOCAL_NODE, publish=publish, backfill_bytes=3_000_000)
+    tailer.start()
+    app.state.tailer = tailer
+
+    async def bg():
+        while True:
+            try:
+                await asyncio.to_thread(sync_local)
+            except Exception as e:
+                print(f"[sync] {e}")
+            await asyncio.sleep(30)
+
+    asyncio.create_task(bg())
+
+
+@app.get("/api/tailer")
+async def tailer_stats():
+    t = getattr(app.state, "tailer", None)
+    if not t:
+        return {"ok": False}
+    return {"ok": True, "node": t.node, "offset": t.offset, "inode": t.inode,
+            **t.stats}

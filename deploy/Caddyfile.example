@@ -1,0 +1,39 @@
+# Caddy reverse proxy example for AEGIS.
+# Copy to /etc/caddy/Caddyfile and replace the placeholders.
+#
+# IMPORTANT: /api/ingest* must be handled OUTSIDE basic_auth, otherwise the
+# push agents receive 401. Authentication for that path is the X-API-Key header
+# validated by the application (F2B_INGEST_KEYS).
+#
+# Generate the basic_auth hash with:
+#   caddy hash-password --plaintext 'your-password'
+
+aegis.example.com {
+	encode zstd gzip
+
+	# machine ingest path — no browser auth, key checked by the app
+	@ingest path /api/ingest /api/ingest/*
+	handle @ingest {
+		reverse_proxy 127.0.0.1:8000 {
+			flush_interval -1
+		}
+	}
+
+	# everything else — browsers, behind basic_auth
+	handle {
+		basic_auth {
+			admin <PASTE_BCRYPT_HASH_HERE>
+		}
+		reverse_proxy 127.0.0.1:8000 {
+			flush_interval -1
+		}
+		header {
+			Strict-Transport-Security "max-age=31536000; includeSubDomains"
+			X-Frame-Options "SAMEORIGIN"
+			X-Content-Type-Options "nosniff"
+			Referrer-Policy "no-referrer"
+			Permissions-Policy "geolocation=(), microphone=(), camera=()"
+			-Server
+		}
+	}
+}

@@ -1,0 +1,55 @@
+# ---- secrets & runtime config: NEVER commit these ----
+.env
+.env.*
+!.env.example
+*.env
+!*.env.example
+f2b.env
+agent.env
+ingest.keys
+*.keys
+*.pem
+*.key
+*.p12
+*.pfx
+secrets/
+
+# ---- credential-bearing config ----
+Caddyfile
+Caddyfile.current
+Caddyfile.*.bak
+docker-compose.override.yml
+
+# ---- data & runtime state ----
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.mmdb
+tail.state
+spool.db
+*.log
+
+# ---- archives / build artifacts ----
+*.tgz
+*.tar.gz
+*.zip
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
+
+# ---- editor / OS ----
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+# ---- local scratch (verification scripts that hold real IPs/keys) ----
+scratch/
+*.local.sh

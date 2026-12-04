@@ -1,0 +1,23 @@
+[Unit]
+# Central dashboard. Must run as root: fail2ban.sock is 0600 root and
+# /var/log/fail2ban.log is 0640 root:adm.
+Description=AEGIS threat intelligence dashboard
+After=network-online.target fail2ban.service
+Wants=network-online.target
+Requires=fail2ban.service
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/aegis
+Environment=PYTHONUNBUFFERED=1
+# Secrets (ingest keys, node IP map) come from this file, mode 0600 root.
+EnvironmentFile=/opt/aegis/aegis.env
+ExecStart=/opt/aegis/venv/bin/uvicorn app:app --host 127.0.0.1 --port 8000 --workers 1 --no-access-log
+Restart=always
+RestartSec=5
+StandardOutput=append:/var/log/aegis.log
+StandardError=append:/var/log/aegis.log
+
+[Install]
+WantedBy=multi-user.target

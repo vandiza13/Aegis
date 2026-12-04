@@ -1,0 +1,230 @@
+#!/usr/bin/env python3
+"""f2b_core — config, SQLite schema/migration, node registry, timezone, GeoIP."""
+import os
+import sqlite3
+import threading
+import time
+from datetime import datetime, timezone
+
+APP_DIR = os.environ.get("F2B_APP_DIR", "/opt/f2b-dashboard")
+DATA_DIR = os.path.join(APP_DIR, "data")
+DB_PATH = os.environ.get("F2B_DB", os.path.join(DATA_DIR, "f2b.db"))
+MMDB_PATH = os.environ.get("F2B_MMDB", os.path.join(DATA_DIR, "dbip-city-lite.mmdb"))
+F2B_LOG = os.environ.get("F2B_LOG", "/var/log/fail2ban.log")
+
+# local node identity
+LOCAL_NODE = os.environ.get("F2B_NODE", "central")
+HOST_LABEL = os.environ.get("F2B_HOST_LABEL", "AEGIS Central")
+
+# Public IP of each node, used to place the attack-arc target on the map.
+# Configure with F2B_NODE_IPS="node:ip,node:ip" — never hardcode your own
+# infrastructure addresses in the repository. Empty = arcs disabled.
+NODE_IPS = {}
+
+
+def node_ips() -> dict:
+    raw = os.environ.get("F2B_NODE_IPS", "").strip()
+    if not raw:
+        return dict(NODE_IPS)
+    out = dict(NODE_IPS)
+    for part in raw.split(","):
+        if ":" in part:
+            n, ip = part.split(":", 1)
+            if n.strip() and ip.strip():
+                out[n.strip()] = ip.strip()
+    return out
+
+# Ingest auth: comma-separated "node:key" pairs. Empty = ingest disabled.
+INGEST_KEYS = {}
+ENGINE = os.environ.get("F2B_ENGINE", "default")
+
+# "auth" jails ban real attackers; "recidive" is a cross-jail roll-up and must
+# not be added to the auth counts, otherwise every repeat is counted twice.
+ROLLUP_GROUPS = {"recidive"}
+
+_tls = threading.local()
+
+
+def db():
+    conn = getattr(_tls, "conn", None)
+    if conn is None:
+        conn = sqlite3.connect(DB_PATH, timeout=30, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        _tls.conn = conn
+    return conn
+
+
+def init_db():
+    c = db()
+    c.executescript("""
+        CREATE TABLE IF NOT EXISTS events(
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          ts TEXT, epoch INTEGER, jail TEXT, action TEXT, ip TEXT,
+          country TEXT, cc TEXT, city TEXT, lat REAL, lon REAL);
+        CREATE INDEX IF NOT EXISTS ix_epoch ON events(epoch);
+        CREATE INDEX IF NOT EXISTS ix_ip ON events(ip);
+        CREATE TABLE IF NOT EXISTS geo(
+          ip TEXT PRIMARY KEY, country TEXT, cc TEXT, city TEXT, lat REAL, lon REAL);
+        CREATE TABLE IF NOT EXISTS banned(
+          ip TEXT PRIMARY KEY, since TEXT, epoch INTEGER);
+        CREATE TABLE IF NOT EXISTS nodes(
+          node TEXT PRIMARY KEY, host TEXT, agent TEXT, last_seen INTEGER,
+          jail_list TEXT, payload TEXT);
+    """)
+    # ---- v1 -> v2 migration (idempotent) ----
+    cols = {r[1] for r in c.execute("PRAGMA table_info(events)")}
+    for col, typ in (("node", "TEXT"), ("group_name", "TEXT"), ("ms", "INTEGER")):
+        if col not in cols:
+            c.execute(f"ALTER TABLE events ADD COLUMN {col} {typ}")
+    # everything that predates multi-node belongs to the local node
+    c.execute("UPDATE events SET node=? WHERE node IS NULL", (LOCAL_NODE,))
+    c.execute("UPDATE events SET group_name='auth' WHERE group_name IS NULL")
+    c.execute("UPDATE events SET ms=0 WHERE ms IS NULL")
+    # banned becomes per-node: rebuild once if the old shape is found
+    bcols = {r[1] for r in c.execute("PRAGMA table_info(banned)")}
+    if "node" not in bcols:
+        c.executescript("""
+            ALTER TABLE banned RENAME TO banned_v1;
+            CREATE TABLE banned(
+              node TEXT, ip TEXT, since TEXT, epoch INTEGER,
+              PRIMARY KEY(node, ip));
+            INSERT INTO banned(node,ip,since,epoch)
+              SELECT '""" + LOCAL_NODE + """', ip, since, epoch FROM banned_v1;
+            DROP TABLE banned_v1;
+        """)
+    # dedupe key so replaying a log range is harmless. Milliseconds are part
+    # of the key because fail2ban logs them: two distinct events in the same
+    # second stay distinct, while a replayed log line collapses.
+    if not c.execute("SELECT 1 FROM sqlite_master WHERE type='index'"
+                     " AND name='ux_event'").fetchone():
+        c.execute("DELETE FROM events WHERE id NOT IN ("
+                  " SELECT MIN(id) FROM events"
+                  " GROUP BY node, epoch, ms, jail, action, ip)")
+    c.execute("CREATE UNIQUE INDEX IF NOT EXISTS ux_event "
+              "ON events(node, epoch, ms, jail, action, ip)")
+    c.execute("CREATE INDEX IF NOT EXISTS ix_events_node ON events(node, epoch)")
+
+
+# ------------------------------------------------------------------ timezone
+_TZ_OFFSET_H = None
+
+
+def tz_offset_hours() -> float:
+    """Offset of the system local timezone vs UTC, in hours (WIB = 7.0)."""
+    global _TZ_OFFSET_H
+    if _TZ_OFFSET_H is None:
+        off = -time.timezone
+        if time.localtime().tm_isdst > 0:
+            off = -time.altzone
+        _TZ_OFFSET_H = off / 3600.0
+    return _TZ_OFFSET_H
+
+
+def local_from_epoch(epoch):
+    if epoch is None:
+        return None
+    return datetime.fromtimestamp(epoch, tz=timezone.utc) + \
+        __import__("datetime").timedelta(hours=tz_offset_hours())
+
+
+# ------------------------------------------------------------------ GeoIP
+_geo_lock = threading.Lock()
+_reader = None
+_reader_failed = False
+
+
+def reader():
+    global _reader, _reader_failed
+    with _geo_lock:
+        if _reader is None and not _reader_failed:
+            try:
+                import maxminddb
+                _reader = maxminddb.open_database(MMDB_PATH)
+            except Exception as e:
+                _reader_failed = True
+                print(f"[geo] mmdb open failed: {e}")
+        return _reader
+
+
+def geo_lookup(ip):
+    with db() as c:
+        row = c.execute("SELECT country,cc,city,lat,lon FROM geo WHERE ip=?",
+                        (ip,)).fetchone()
+    if row:
+        return dict(row)
+    r = reader()
+    out = {"country": None, "cc": None, "city": None, "lat": None, "lon": None}
+    if r:
+        try:
+            d = r.get(ip)
+        except Exception:
+            d = None
+        if d:
+            country = d.get("country") or {}
+            if isinstance(country, dict):
+                out["cc"] = country.get("iso_code") or country.get("code")
+                names = country.get("names") or {}
+                out["country"] = names.get("en") if isinstance(names, dict) else None
+            else:
+                out["cc"] = country or d.get("country_code")
+                nm = d.get("country_name")
+                out["country"] = nm if isinstance(nm, str) else None
+            city = d.get("city")
+            if isinstance(city, dict):
+                cn = city.get("names") or {}
+                out["city"] = cn.get("en") if isinstance(cn, dict) else None
+            elif isinstance(city, str):
+                out["city"] = city
+            loc = d.get("location") or {}
+            if isinstance(loc, dict):
+                out["lat"] = loc.get("latitude")
+                out["lon"] = loc.get("longitude")
+    with db() as c:
+        c.execute("INSERT OR REPLACE INTO geo(ip,country,cc,city,lat,lon)"
+                  " VALUES(?,?,?,?,?,?)",
+                  (ip, out["country"], out["cc"], out["city"], out["lat"], out["lon"]))
+    return out
+
+
+def insert_events(rows, node=None):
+    """Insert event dicts idempotently. Returns number of new rows."""
+    if not rows:
+        return 0
+    new = 0
+    with db() as c:
+        for r in rows:
+            g = geo_lookup(r["ip"])
+            grp = r.get("group_name") or r.get("group") or "auth"
+            cur = c.execute(
+                "INSERT OR IGNORE INTO events"
+                "(ts,epoch,ms,jail,action,ip,country,cc,city,lat,lon,node,group_name)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (r["ts"], int(r["epoch"]), int(r.get("ms") or 0), r["jail"],
+                 r["action"], r["ip"],
+                 g["country"], g["cc"], g["city"], g["lat"], g["lon"],
+                 node or r.get("node") or LOCAL_NODE, grp))
+            if cur.rowcount:
+                new += 1
+    return new
+
+
+def upsert_node(node, host, agent, jail_list, payload):
+    with db() as c:
+        c.execute("INSERT INTO nodes(node,host,agent,last_seen,jail_list,payload)"
+                  " VALUES(?,?,?,?,?,?) ON CONFLICT(node) DO UPDATE SET"
+                  " host=excluded.host, agent=excluded.agent,"
+                  " last_seen=excluded.last_seen, jail_list=excluded.jail_list,"
+                  " payload=excluded.payload",
+                  (node, host, agent, int(time.time()),
+                   ",".join(jail_list or []), payload))
+
+
+def parse_ts_local(ts: str):
+    """'2026-12-04 12:49:03' (node local time) -> real UTC epoch."""
+    try:
+        return int(datetime.strptime(ts, "%Y-%m-%d %H:%M:%S").timestamp())
+    except ValueError:
+        return None
