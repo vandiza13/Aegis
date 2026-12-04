@@ -394,6 +394,9 @@ async def auth_me(request: Request):
         "authenticated": (not enabled) or bool(sess),
         "user": sess.get("u") if sess else None,
         "host": f2b_core.HOST_LABEL,
+        # the address the login rate limiter will bucket on — exposed so proxy
+        # misconfiguration (edge IP instead of client) is visible, not silent
+        "client_ip": _client_ip(request),
     }
 
 
