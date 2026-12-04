@@ -1194,36 +1194,42 @@ function playSonar(){
 }
 
 /* ======================== INTERACTIVE THREAT MAP ======================== */
-const map = L.map('map',{worldCopyJump:true,minZoom:2,maxZoom:16,zoomControl:true,preferCanvas:false}).setView([18,12],2);
+const map = L.map('map',{
+  worldCopyJump:false,          // one world only: no duplicate-tile seam
+  noWrap:true,
+  minZoom:2,maxZoom:16,zoomControl:true,preferCanvas:false,
+  maxBounds:[[-85,-180],[85,180]],
+  maxBoundsViscosity:0.9        // hard stop at the world edge
+}).setView([18,12],2);
 map.attributionControl.setPrefix('');
 map.zoomControl.setPosition('bottomright');
 
 const BASEMAPS = {
   tactical_dark: L.layerGroup([
     L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}',
-      {attribution:'Tiles &copy; Esri',maxZoom:16}),
+      {attribution:'Tiles &copy; Esri',maxZoom:16,noWrap:true}),
     L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}',
-      {attribution:'Tiles &copy; Esri',maxZoom:16})
+      {attribution:'Tiles &copy; Esri',maxZoom:16,noWrap:true})
   ]),
   stealth_dark: L.layerGroup([
     L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}',
-      {attribution:'Tiles &copy; Esri',maxZoom:16})
+      {attribution:'Tiles &copy; Esri',maxZoom:16,noWrap:true})
   ]),
   tactical_light: L.layerGroup([
     L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}',
-      {attribution:'Tiles &copy; Esri',maxZoom:16}),
+      {attribution:'Tiles &copy; Esri',maxZoom:16,noWrap:true}),
     L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Reference/MapServer/tile/{z}/{y}/{x}',
-      {attribution:'Tiles &copy; Esri',maxZoom:16})
+      {attribution:'Tiles &copy; Esri',maxZoom:16,noWrap:true})
   ]),
   stealth_light: L.layerGroup([
     L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}',
-      {attribution:'Tiles &copy; Esri',maxZoom:16})
+      {attribution:'Tiles &copy; Esri',maxZoom:16,noWrap:true})
   ]),
   sat: L.layerGroup([
     L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
-      {attribution:'Tiles &copy; Esri',maxZoom:16}),
+      {attribution:'Tiles &copy; Esri',maxZoom:16,noWrap:true}),
     L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}',
-      {attribution:'Tiles &copy; Esri',maxZoom:16})
+      {attribution:'Tiles &copy; Esri',maxZoom:16,noWrap:true})
   ])
 };
 let activeBaseMode='tactical';
@@ -1318,12 +1324,15 @@ map.on('click', ()=>{ closeMapPopovers(); clearMapSelection(); });
 
 function bezierPoints(a,b,n=40){
   let [lat1,lon1]=a, [lat2,lon2]=b;
-  let d=lon2-lon1;
-  if(d>180) lon2-=360; else if(d<-180) lon2+=360;
+  // Single-world map: never shift longitudes by ±360, or the arc is drawn in a
+  // wrapped world copy that sits outside the viewport. Skip such arcs instead
+  // (only happens for sources across the antimeridian from the target).
+  if(Math.abs(lon2-lon1)>180) return [];
+  lat1=Math.max(-85,Math.min(85,lat1)); lat2=Math.max(-85,Math.min(85,lat2));
   const mlat=(lat1+lat2)/2, mlon=(lon1+lon2)/2;
   const dist=Math.hypot(lon2-lon1, lat2-lat1);
   const bow=Math.min(34, Math.max(6, dist*0.28));
-  const clat=mlat+bow, clon=mlon;
+  const clat=Math.max(-85,Math.min(85,mlat+bow)), clon=mlon;
   const pts=[];
   for(let i=0;i<=n;i++){
     const t=i/n, u=1-t;
@@ -1352,6 +1361,13 @@ function spawnArc(from,to,color,dur=1250,force=false){
   if(!from||!to) return;
   const col = color || T().crit;
   const pts=bezierPoints(from,to);
+  if(!pts.length) return;          // antimeridian case: skip, never wrap
+
+  // keep the arc inside the visible map: if any vertex would leave the world
+  // box, drop the arc rather than letting it fly off the panel edge
+  for(const p of pts){
+    if(!isFinite(p[0]) || !isFinite(p[1]) || Math.abs(p[1])>180 || Math.abs(p[0])>85) return;
+  }
   const glow=L.polyline(pts,{color:col,weight:9,opacity:.12,interactive:false}).addTo(arcLayer);
   const base=L.polyline(pts,{color:col,weight:1.6,opacity:.40,interactive:false}).addTo(arcLayer);
   const comet=L.polyline(pts,{color:col,weight:3,opacity:1,interactive:false}).addTo(arcLayer);
@@ -2352,6 +2368,58 @@ function toggleMapExpand(){
   setTimeout(()=>{ map.invalidateSize(); heatLayer._reset(); }, 220);
 }
 $('btnExpand').onclick=toggleMapExpand;
+
+/* Keep Leaflet's SVG overlay the same size as its container. If the panel is
+   resized after init and the overlay keeps its old dimensions, every marker and
+   arc is drawn at the wrong scale and spills outside the map. */
+let _mapResizeT=null, _mapRaf=null;
+/* Leaflet leaves its overlay SVG at the size measured during init. If the panel
+   settles to a smaller size afterwards, the overlay keeps stale dimensions and
+   everything drawn on it spills outside the map. Force the geometry to match. */
+function syncMapOverlay(){
+  const el=document.getElementById('map');
+  if(!el) return;
+  const w=el.clientWidth, h=el.clientHeight;
+  if(!w || !h) return;
+  el.querySelectorAll('.leaflet-overlay-pane svg').forEach(s=>{
+    if(s.getAttribute('width')!==String(w)) s.setAttribute('width', w);
+    if(s.getAttribute('height')!==String(h)) s.setAttribute('height', h);
+    s.style.width=w+'px';
+    s.style.height=h+'px';
+  });
+  el.querySelectorAll('.leaflet-overlay-pane canvas').forEach(c=>{
+    if(c.width!==w) c.width=w;
+    if(c.height!==h) c.height=h;
+    c.style.width=w+'px';
+    c.style.height=h+'px';
+  });
+}
+function _resizeMap(){
+  // rAF coalescing, not a self-cancelling timer: a debounce driven by
+  // ResizeObserver can starve forever when the observed box keeps changing.
+  if(_mapRaf) return;
+  _mapRaf=requestAnimationFrame(()=>{
+    _mapRaf=null;
+    syncMapOverlay();                                   // before Leaflet reads
+    try{ map.invalidateSize({animate:false,pan:false}); }catch(_){}
+    try{ heatLayer._reset(); }catch(_){}
+    syncMapOverlay();                                   // after Leaflet writes
+  });
+}
+if(window.ResizeObserver){
+  try{ new ResizeObserver(_resizeMap).observe(document.getElementById('map')); }catch(_){}
+}
+window.addEventListener('resize',_resizeMap);
+window.addEventListener('orientationchange',_resizeMap);
+window.addEventListener('load',()=>{ setTimeout(_resizeMap,0); setTimeout(_resizeMap,300); });
+document.addEventListener('DOMContentLoaded',()=>{ setTimeout(_resizeMap,0); });
+setTimeout(_resizeMap, 600);
+setTimeout(_resizeMap, 2000);
+/* Leaflet's own events always fire on the map, so hook them too. */
+try{ map.on('load resize moveend zoomend viewreset', syncMapOverlay); }catch(_){}
+/* Cheap self-heal: the panel can settle to its final size after every timer
+   above has already run. One query + attribute compare, no-op once in sync. */
+setInterval(syncMapOverlay, 800);
 
 $('feedTabs').querySelectorAll('button').forEach(b=>{
   b.onclick=()=>{
