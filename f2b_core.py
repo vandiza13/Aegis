@@ -14,6 +14,7 @@ APP_DIR = os.environ.get("F2B_APP_DIR",
 DATA_DIR = os.path.join(APP_DIR, "data")
 DB_PATH = os.environ.get("F2B_DB", os.path.join(DATA_DIR, "f2b.db"))
 MMDB_PATH = os.environ.get("F2B_MMDB", os.path.join(DATA_DIR, "dbip-city-lite.mmdb"))
+ASN_MMDB_PATH = os.environ.get("F2B_ASN_MMDB", os.path.join(DATA_DIR, "dbip-asn-lite.mmdb"))
 F2B_LOG = os.environ.get("F2B_LOG", "/var/log/fail2ban.log")
 
 # local node identity
@@ -103,12 +104,38 @@ def init_db():
         CREATE TABLE IF NOT EXISTS nodes(
           node TEXT PRIMARY KEY, host TEXT, agent TEXT, last_seen INTEGER,
           jail_list TEXT, payload TEXT);
+        CREATE TABLE IF NOT EXISTS alerts(
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          epoch INTEGER, ts TEXT, kind TEXT, severity TEXT,
+          node TEXT, ip TEXT, title TEXT, detail TEXT,
+          channels TEXT, status TEXT);
+        CREATE INDEX IF NOT EXISTS ix_alerts_epoch ON alerts(epoch);
+        CREATE TABLE IF NOT EXISTS whitelist(
+          cidr TEXT PRIMARY KEY, note TEXT, added_by TEXT,
+          epoch INTEGER, ts TEXT);
+        CREATE TABLE IF NOT EXISTS commands(
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          epoch INTEGER, ts TEXT, node TEXT, action TEXT,
+          target TEXT, jail TEXT, reason TEXT, actor TEXT,
+          status TEXT, result TEXT, updated_epoch INTEGER);
+        CREATE INDEX IF NOT EXISTS ix_commands_node_status ON commands(node, status);
+        CREATE TABLE IF NOT EXISTS audit_log(
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          epoch INTEGER, ts TEXT, actor TEXT, action TEXT,
+          node TEXT, target TEXT, jail TEXT, reason TEXT,
+          status TEXT, detail TEXT);
+        CREATE INDEX IF NOT EXISTS ix_audit_epoch ON audit_log(epoch);
     """)
-    # ---- v1 -> v2 migration (idempotent) ----
+    # ---- v1 -> v2 -> v3 migrations (idempotent) ----
     cols = {r[1] for r in c.execute("PRAGMA table_info(events)")}
-    for col, typ in (("node", "TEXT"), ("group_name", "TEXT"), ("ms", "INTEGER")):
+    for col, typ in (("node", "TEXT"), ("group_name", "TEXT"), ("ms", "INTEGER"),
+                     ("asn", "INTEGER"), ("org", "TEXT")):
         if col not in cols:
             c.execute(f"ALTER TABLE events ADD COLUMN {col} {typ}")
+    gcols = {r[1] for r in c.execute("PRAGMA table_info(geo)")}
+    for col, typ in (("asn", "INTEGER"), ("org", "TEXT")):
+        if col not in gcols:
+            c.execute(f"ALTER TABLE geo ADD COLUMN {col} {typ}")
     # everything that predates multi-node belongs to the local node
     c.execute("UPDATE events SET node=? WHERE node IS NULL", (LOCAL_NODE,))
     c.execute("UPDATE events SET group_name='auth' WHERE group_name IS NULL")
@@ -161,10 +188,12 @@ def local_from_epoch(epoch):
         __import__("datetime").timedelta(hours=tz_offset_hours())
 
 
-# ------------------------------------------------------------------ GeoIP
+# ------------------------------------------------------------------ GeoIP + ASN
 _geo_lock = threading.Lock()
 _reader = None
 _reader_failed = False
+_asn_reader = None
+_asn_failed = False
 
 
 def reader():
@@ -180,51 +209,111 @@ def reader():
         return _reader
 
 
+def asn_reader():
+    global _asn_reader, _asn_failed
+    with _geo_lock:
+        if _asn_reader is None and not _asn_failed:
+            if not os.path.isfile(ASN_MMDB_PATH):
+                _asn_failed = True
+                return None
+            try:
+                import maxminddb
+                _asn_reader = maxminddb.open_database(ASN_MMDB_PATH)
+            except Exception as e:
+                _asn_failed = True
+                print(f"[asn] mmdb open failed: {e}")
+        return _asn_reader
+
+
 def geo_ok() -> bool:
     """True when the GeoIP database is usable. Read live, not at import time."""
     return reader() is not None
 
 
+def asn_ok() -> bool:
+    """True when the offline ASN database is usable."""
+    return asn_reader() is not None
+
+
+def asn_lookup(ip):
+    """Offline ASN/organization lookup via MaxMind/DB-IP ASN MMDB."""
+    out = {"asn": None, "org": None}
+    if not ip:
+        return out
+    ar = asn_reader()
+    if not ar:
+        return out
+    try:
+        d = ar.get(ip)
+    except Exception:
+        d = None
+    if isinstance(d, dict):
+        num = d.get("autonomous_system_number") or d.get("asn")
+        org = d.get("autonomous_system_organization") or d.get("org")
+        try:
+            out["asn"] = int(num) if num is not None else None
+        except (TypeError, ValueError):
+            out["asn"] = None
+        if isinstance(org, str) and org.strip():
+            out["org"] = org.strip()[:120]
+    return out
+
+
 def geo_lookup(ip):
-    out = {"country": None, "cc": None, "city": None, "lat": None, "lon": None}
+    out = {"country": None, "cc": None, "city": None, "lat": None, "lon": None,
+           "asn": None, "org": None}
     if not ip:
         return out
     c = db()
-    row = c.execute("SELECT country,cc,city,lat,lon FROM geo WHERE ip=?",
+    row = c.execute("SELECT country,cc,city,lat,lon,asn,org FROM geo WHERE ip=?",
                     (ip,)).fetchone()
     if row:
-        return dict(row)
+        d = dict(row)
+        # Opportunistically backfill ASN if an ASN mmdb was installed later
+        if d.get("asn") is None and asn_reader() is not None:
+            a = asn_lookup(ip)
+            if a["asn"] is not None or a["org"]:
+                d["asn"], d["org"] = a["asn"], a["org"]
+                c.execute("UPDATE geo SET asn=?, org=? WHERE ip=?",
+                          (d["asn"], d["org"], ip))
+        return d
     r = reader()
-    if not r:
-        # Don't poison the geo cache with NULLs if MMDB isn't installed yet.
+    ar = asn_reader()
+    if not r and not ar:
+        # Don't poison the geo cache with NULLs if no MMDB is installed yet.
         return out
-    try:
-        d = r.get(ip)
-    except Exception:
-        d = None
-    if d:
-        country = d.get("country") or {}
-        if isinstance(country, dict):
-            out["cc"] = country.get("iso_code") or country.get("code")
-            names = country.get("names") or {}
-            out["country"] = names.get("en") if isinstance(names, dict) else None
-        else:
-            out["cc"] = country or d.get("country_code")
-            nm = d.get("country_name")
-            out["country"] = nm if isinstance(nm, str) else None
-        city = d.get("city")
-        if isinstance(city, dict):
-            cn = city.get("names") or {}
-            out["city"] = cn.get("en") if isinstance(cn, dict) else None
-        elif isinstance(city, str):
-            out["city"] = city
-        loc = d.get("location") or {}
-        if isinstance(loc, dict):
-            out["lat"] = loc.get("latitude")
-            out["lon"] = loc.get("longitude")
-    c.execute("INSERT OR REPLACE INTO geo(ip,country,cc,city,lat,lon)"
-              " VALUES(?,?,?,?,?,?)",
-              (ip, out["country"], out["cc"], out["city"], out["lat"], out["lon"]))
+    if r:
+        try:
+            d = r.get(ip)
+        except Exception:
+            d = None
+        if d:
+            country = d.get("country") or {}
+            if isinstance(country, dict):
+                out["cc"] = country.get("iso_code") or country.get("code")
+                names = country.get("names") or {}
+                out["country"] = names.get("en") if isinstance(names, dict) else None
+            else:
+                out["cc"] = country or d.get("country_code")
+                nm = d.get("country_name")
+                out["country"] = nm if isinstance(nm, str) else None
+            city = d.get("city")
+            if isinstance(city, dict):
+                cn = city.get("names") or {}
+                out["city"] = cn.get("en") if isinstance(cn, dict) else None
+            elif isinstance(city, str):
+                out["city"] = city
+            loc = d.get("location") or {}
+            if isinstance(loc, dict):
+                out["lat"] = loc.get("latitude")
+                out["lon"] = loc.get("longitude")
+    if ar:
+        a = asn_lookup(ip)
+        out["asn"], out["org"] = a["asn"], a["org"]
+    c.execute("INSERT OR REPLACE INTO geo(ip,country,cc,city,lat,lon,asn,org)"
+              " VALUES(?,?,?,?,?,?,?,?)",
+              (ip, out["country"], out["cc"], out["city"], out["lat"], out["lon"],
+               out["asn"], out["org"]))
     return out
 
 
@@ -239,15 +328,93 @@ def insert_events(rows, node=None):
             grp = r.get("group_name") or r.get("group") or "auth"
             cur = c.execute(
                 "INSERT OR IGNORE INTO events"
-                "(ts,epoch,ms,jail,action,ip,country,cc,city,lat,lon,node,group_name)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "(ts,epoch,ms,jail,action,ip,country,cc,city,lat,lon,asn,org,node,group_name)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (r["ts"], int(r["epoch"]), int(r.get("ms") or 0), r["jail"],
                  r["action"], r["ip"],
                  g["country"], g["cc"], g["city"], g["lat"], g["lon"],
+                 g.get("asn"), g.get("org"),
                  node or r.get("node") or LOCAL_NODE, grp))
             if cur.rowcount:
                 new += 1
     return new
+
+
+# ------------------------------------------------------- retention & DB health
+def retention_days() -> int:
+    try:
+        return max(0, int(os.environ.get("F2B_RETENTION_DAYS", "90")))
+    except ValueError:
+        return 90
+
+
+def alert_retention_days() -> int:
+    try:
+        return max(0, int(os.environ.get("F2B_ALERT_RETENTION_DAYS", "30")))
+    except ValueError:
+        return 30
+
+
+def prune_old_data(event_days=None, alert_days=None) -> dict:
+    """Prune expired events/alerts, reap orphan geo rows, and checkpoint WAL."""
+    ev_days = retention_days() if event_days is None else max(0, int(event_days))
+    al_days = alert_retention_days() if alert_days is None else max(0, int(alert_days))
+    now = int(time.time())
+    res = {"events_deleted": 0, "alerts_deleted": 0, "geo_deleted": 0}
+    with tx() as c:
+        if ev_days > 0:
+            cutoff = now - ev_days * 86400
+            cur = c.execute("DELETE FROM events WHERE epoch < ?", (cutoff,))
+            res["events_deleted"] = cur.rowcount or 0
+        if al_days > 0:
+            al_cutoff = now - al_days * 86400
+            cur = c.execute("DELETE FROM alerts WHERE epoch < ?", (al_cutoff,))
+            res["alerts_deleted"] = cur.rowcount or 0
+            c.execute("DELETE FROM commands WHERE status IN ('done','failed','expired') AND epoch < ?",
+                      (al_cutoff,))
+        if ev_days > 0:
+            c.execute("DELETE FROM audit_log WHERE epoch < ?", (now - ev_days * 86400,))
+        if res["events_deleted"] > 0:
+            cur = c.execute(
+                "DELETE FROM geo WHERE ip NOT IN (SELECT DISTINCT ip FROM events)"
+                " AND ip NOT IN (SELECT DISTINCT ip FROM banned)")
+            res["geo_deleted"] = cur.rowcount or 0
+    try:
+        c = db()
+        c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        c.execute("PRAGMA optimize")
+    except Exception:
+        pass
+    return res
+
+
+def db_stats() -> dict:
+    """Compact DB operational metrics for /api/health and dashboard footer."""
+    size = 0
+    for suffix in ("", "-wal", "-shm"):
+        p = DB_PATH + suffix
+        if os.path.isfile(p):
+            try:
+                size += os.path.getsize(p)
+            except OSError:
+                pass
+    now = int(time.time())
+    with db() as c:
+        ev_tot = c.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+        al_24h = c.execute("SELECT COUNT(*) FROM alerts WHERE epoch>=?",
+                           (now - 86400,)).fetchone()[0]
+        wl_cnt = c.execute("SELECT COUNT(*) FROM whitelist").fetchone()[0]
+        cmd_pend = c.execute("SELECT COUNT(*) FROM commands WHERE status IN ('pending','running')").fetchone()[0]
+    return {
+        "db_size_bytes": size,
+        "events_total": ev_tot,
+        "alerts_24h": al_24h,
+        "whitelist_count": wl_cnt,
+        "pending_commands": cmd_pend,
+        "retention_days": retention_days(),
+        "geo_ok": geo_ok(),
+        "asn_ok": asn_ok(),
+    }
 
 
 def upsert_node(node, host, agent, jail_list, payload):

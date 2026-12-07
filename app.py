@@ -25,8 +25,11 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import (HTMLResponse, JSONResponse, RedirectResponse,
                                StreamingResponse)
 
+import f2b_actions
+import f2b_alerts
 import f2b_auth
 import f2b_core
+import f2b_export
 import f2b_proxy
 from f2b_core import (APP_DIR, LOCAL_NODE, db, geo_lookup, init_db,
                       insert_events, tx, upsert_node)
@@ -63,8 +66,11 @@ async def session_guard(request: Request, call_next):
     path = request.url.path
     if (not f2b_auth.auth_enabled()
             or path in _PUBLIC_PATHS
+            or path.startswith("/assets/")
             or path == "/api/ingest"
-            or path.startswith("/api/ingest/")):
+            or path.startswith("/api/ingest/")
+            or (path.startswith("/api/export/")
+                and f2b_export.feed_token_valid(request))):
         return await call_next(request)
     sess = f2b_auth.read_token(request.cookies.get(f2b_auth.COOKIE_NAME))
     if not sess:
@@ -305,6 +311,10 @@ async def ingest(payload: dict, x_api_key: str = Header(default=None),
             continue
     new = await asyncio.to_thread(insert_events, clean, node)
     if new:
+        try:
+            await asyncio.to_thread(f2b_alerts.evaluate_events, clean, node)
+        except Exception as e:
+            print(f"[alert] eval error: {e}")
         for e in clean[-100:]:
             try:
                 payload = dict(e)
@@ -347,6 +357,10 @@ async def ingest_status(payload: dict, x_api_key: str = Header(default=None),
 
 app.include_router(api_router)
 app.include_router(insights_router)
+app.include_router(f2b_alerts.router)
+app.include_router(f2b_export.router)
+app.include_router(f2b_actions.router)
+f2b_actions.configure(publish_fn=publish, require_key_fn=require_key)
 
 
 @app.get("/api/stream")
@@ -470,6 +484,32 @@ async def favicon():
                     headers={"Cache-Control": "public, max-age=86400"})
 
 
+_ASSET_TYPES = {
+    ".css": "text/css; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".svg": "image/svg+xml",
+}
+_ASSET_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+
+@app.get("/assets/{name}")
+async def serve_asset(name: str):
+    """Serve modular frontend CSS/JS with explicit MIME types (safe on Windows/Linux)."""
+    if not _ASSET_RE.match(name) or ".." in name:
+        raise HTTPException(status_code=404)
+    ext = os.path.splitext(name)[1].lower()
+    mime = _ASSET_TYPES.get(ext)
+    if not mime:
+        raise HTTPException(status_code=404)
+    p = os.path.join(APP_DIR, "static", "assets", name)
+    if not os.path.isfile(p):
+        raise HTTPException(status_code=404)
+    from fastapi.responses import Response
+    with open(p, "rb") as fh:
+        return Response(content=fh.read(), media_type=mime,
+                        headers={"Cache-Control": "no-cache"})
+
+
 @app.get("/", response_class=HTMLResponse)
 async def index():
     with open(os.path.join(APP_DIR, "static", "index.html"), encoding="utf-8") as fh:
@@ -485,16 +525,32 @@ async def startup():
     _loop = asyncio.get_running_loop()
     hub.loop = _loop
     init_db()
-    tailer = Tailer(LOCAL_NODE, publish=publish, backfill_bytes=3_000_000)
+    f2b_alerts.set_publisher(publish)
+    tailer = Tailer(LOCAL_NODE, publish=publish, backfill_bytes=3_000_000,
+                    on_events=f2b_alerts.evaluate_events)
     tailer.start()
     app.state.tailer = tailer
 
     async def bg():
+        last_prune = 0.0
         while True:
             try:
                 await asyncio.to_thread(sync_local)
             except Exception as e:
                 print(f"[sync] {e}")
+            try:
+                await asyncio.to_thread(f2b_alerts.check_nodes)
+            except Exception as e:
+                print(f"[alert] node check error: {e}")
+            now_m = time.monotonic()
+            if now_m - last_prune >= 21600:
+                try:
+                    res = await asyncio.to_thread(f2b_core.prune_old_data)
+                    if res.get("events_deleted") or res.get("alerts_deleted"):
+                        print(f"[retention] pruned {res}")
+                except Exception as e:
+                    print(f"[retention] {e}")
+                last_prune = now_m
             await asyncio.sleep(30)
 
     asyncio.create_task(bg())

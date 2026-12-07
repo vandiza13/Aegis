@@ -71,12 +71,14 @@ def parse_lines(raw: bytes, strict_partial=True):
 class Tailer(threading.Thread):
     daemon = True
 
-    def __init__(self, node, path=None, backfill_bytes=3_000_000, publish=None):
+    def __init__(self, node, path=None, backfill_bytes=3_000_000, publish=None,
+                 on_events=None):
         super().__init__(name="f2b-tail", daemon=True)
         self.node = node
         self.path = path or F2B_LOG
         self.backfill = backfill_bytes
         self.publish = publish
+        self.on_events = on_events
         self.offset = 0
         self.inode = None
         self.stop_flag = threading.Event()
@@ -135,6 +137,11 @@ class Tailer(threading.Thread):
         self.stats["inserted"] += new
         for e in events:
             e["node"] = self.node
+        if new and self.on_events and self.stats["passes"] > 0:
+            try:
+                self.on_events(local, self.node)
+            except Exception as e:
+                print(f"[tail] alert hook error: {e}")
         if self.publish:
             for e in events[-200:]:
                 try:

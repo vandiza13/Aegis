@@ -48,7 +48,7 @@ def attackers(limit: int = 12, hours: int = 720, node: str = None):
             " GROUP BY ip ORDER BY bans DESC, hits DESC LIMIT ?",
             [since] + nargs + [lim]).fetchall()
         geos = {r["ip"]: dict(r) for r in c.execute(
-            "SELECT ip,country,cc,city,lat,lon FROM geo").fetchall()}
+            "SELECT ip,country,cc,city,lat,lon,asn,org FROM geo").fetchall()}
         banned = {r["ip"] for r in c.execute(
             "SELECT ip FROM banned WHERE 1=1" + nf, nargs).fetchall()}
         jails = {}

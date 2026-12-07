@@ -146,6 +146,33 @@ with TestClient(app) as cl:
         geo_cnt = c.execute("SELECT COUNT(*) FROM geo").fetchone()[0]
     ok &= check("missing mmdb & empty node IP do not poison geo table", geo_cnt == 0, geo_cnt)
 
+    # ---- modular static assets & map timeline API --------------------------
+    r_css = cl.get("/assets/aegis.css")
+    ok &= check("GET /assets/aegis.css -> 200 text/css",
+                r_css.status_code == 200 and "text/css" in r_css.headers.get("content-type", ""),
+                (r_css.status_code, r_css.headers.get("content-type")))
+    r_js = cl.get("/assets/app.js")
+    ok &= check("GET /assets/app.js -> 200 application/javascript",
+                r_js.status_code == 200 and "javascript" in r_js.headers.get("content-type", ""),
+                (r_js.status_code, r_js.headers.get("content-type")))
+    r_trav = cl.get("/assets/..%2Findex.html")
+    ok &= check("GET /assets/ traversal -> 404", r_trav.status_code == 404, r_trav.status_code)
+    r_missing = cl.get("/assets/does-not-exist.js")
+    ok &= check("GET /assets/ missing -> 404", r_missing.status_code == 404, r_missing.status_code)
+
+    # seed synthetic geo coordinates to exercise /api/map first_seen + /api/map/timeline
+    with f2b_core.tx() as c:
+        c.execute("UPDATE events SET cc='AU', country='Australia', city='Sydney', lat=-33.86, lon=151.20"
+                  " WHERE ip='1.1.1.1'")
+    mp = cl.get("/api/map?hours=24").json()["points"]
+    ok &= check("GET /api/map includes first_seen & last_seen",
+                len(mp) == 1 and "first_seen" in mp[0] and "last_seen" in mp[0], mp)
+    mtl = cl.get("/api/map/timeline?hours=24").json()
+    ok &= check("GET /api/map/timeline returns chronological geo Ban events",
+                len(mtl.get("events", [])) == 1 and mtl["events"][0]["ip"] == "1.1.1.1"
+                and mtl.get("min_epoch", 0) > 0 and mtl.get("max_epoch", 0) >= mtl.get("min_epoch", 0),
+                mtl)
+
 print()
 print("RESULT:", "ALL PASS" if ok else "FAILURES PRESENT")
 sys.exit(0 if ok else 1)

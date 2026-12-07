@@ -20,6 +20,7 @@ Design notes
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import os
 import re
@@ -33,8 +34,9 @@ import urllib.error
 import urllib.request
 from datetime import datetime
 
-VERSION = "2.0.1"
+VERSION = "2.1.0"
 BACKFILL_BYTES = 2_000_000          # ~2 MB of log on first boot
+_CMD_JAIL_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 STATE_DIR = "/var/lib/aegis-agent"  # created 0700 by deploy/deploy_agent.sh
 LEGACY_STATE_DIR = "/var/lib/f2b-agent"
 MAX_BATCH = 500                     # events per POST
@@ -71,6 +73,7 @@ class Cfg:
         self.jails = [j.strip() for j in a.jails.split(",") if j.strip()]
         self.interval = a.interval
         self.backfill = a.backfill_bytes
+        self.allow_commands = bool(getattr(a, "allow_commands", False))
         os.makedirs(self.state_dir, exist_ok=True)
         self.state_file = os.path.join(self.state_dir, "tail.state")
         self.spool_db = os.path.join(self.state_dir, "spool.db")
@@ -320,15 +323,117 @@ def flush_spool(cfg: Cfg) -> int:
     return len(done)
 
 
+# --------------------------------------------------- active response (opt-in)
+def get_json(cfg: Cfg, path: str):
+    req = urllib.request.Request(
+        cfg.central + path, method="GET",
+        headers={"X-API-Key": cfg.key,
+                 "User-Agent": f"f2b-agent/{VERSION}",
+                 "X-F2B-Node": cfg.node})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            if 200 <= r.status < 300:
+                return json.loads(r.read().decode() or "{}")
+    except urllib.error.HTTPError as e:
+        log(f"GET {path} -> HTTP {e.code} {e.reason}")
+    except Exception as e:
+        log(f"GET {path} failed: {e}")
+    return None
+
+
+def _run_f2b(args: list) -> tuple[bool, str]:
+    try:
+        p = subprocess.run(["fail2ban-client"] + args,
+                           capture_output=True, text=True, timeout=15, shell=False)
+        out = (p.stdout or p.stderr or "").strip()[:240]
+        return p.returncode == 0, out or f"exit={p.returncode}"
+    except Exception as e:
+        return False, f"{type(e).__name__}: {e}"[:240]
+
+
+def execute_command(cmd: dict, active_jails: list) -> tuple[bool, str]:
+    """Strictly validate and run a single central active-response command."""
+    action = str(cmd.get("action") or "").strip()
+    target = str(cmd.get("target") or "").strip()
+    jail = str(cmd.get("jail") or "sshd").strip()
+
+    if action not in ("ban", "unban", "whitelist_add", "whitelist_del"):
+        return False, f"rejected unsupported action: {action}"
+    try:
+        if "/" in target:
+            if action in ("ban", "unban"):
+                return False, "CIDR target not valid for ban/unban"
+            net = ipaddress.ip_network(target, strict=False)
+            if net.prefixlen == 0:
+                return False, "wildcard CIDR rejected"
+            target = str(net)
+        else:
+            addr = ipaddress.ip_address(target)
+            if action == "ban" and (addr.is_loopback or addr.is_unspecified or addr.is_link_local):
+                return False, "protected address rejected"
+            target = str(addr)
+    except ValueError:
+        return False, f"invalid target: {target[:48]}"
+
+    if jail != "all" and not _CMD_JAIL_RE.match(jail):
+        return False, f"invalid jail: {jail[:40]}"
+
+    jails = [jail] if jail != "all" else ([j for j in active_jails if _CMD_JAIL_RE.match(j)] or ["sshd"])
+    if action == "ban":
+        return _run_f2b(["set", jails[0], "banip", target])
+    if action == "unban":
+        if jail != "all":
+            ok, out = _run_f2b(["set", jail, "unbanip", target])
+            if ok:
+                return True, out
+        return _run_f2b(["unban", target])
+    if action == "whitelist_add":
+        outs, all_ok = [], True
+        for j in jails:
+            ok, out = _run_f2b(["set", j, "addignoreip", target])
+            all_ok &= ok
+            outs.append(f"{j}:{out}")
+        if "/" not in target:
+            _run_f2b(["unban", target])
+        return all_ok, "; ".join(outs)[:240]
+    if action == "whitelist_del":
+        outs, all_ok = [], True
+        for j in jails:
+            ok, out = _run_f2b(["set", j, "delignoreip", target])
+            all_ok &= ok
+            outs.append(f"{j}:{out}")
+        return all_ok, "; ".join(outs)[:240]
+    return False, "unhandled action"
+
+
+def poll_commands(cfg: Cfg, active_jails: list) -> int:
+    """Pull and execute pending active-response commands when --allow-commands is set."""
+    if not cfg.allow_commands:
+        return 0
+    data = get_json(cfg, "/api/ingest/commands")
+    cmds = (data or {}).get("commands") or []
+    done = 0
+    for cmd in cmds:
+        cid = cmd.get("id")
+        if not isinstance(cid, int):
+            continue
+        ok, out = execute_command(cmd, active_jails)
+        log(f"cmd #{cid} {cmd.get('action')} {cmd.get('target')} -> {'ok' if ok else 'fail'}: {out}")
+        post(cfg, f"/api/ingest/commands/{cid}/result", {"ok": ok, "output": out})
+        done += 1
+    return done
+
+
 # ------------------------------------------------------------------ main loop
 def run(cfg: Cfg) -> None:
     host = socket.gethostname()
     log(f"v{VERSION} node={cfg.node} host={host} central={cfg.central} "
-        f"jails={cfg.jails or 'auto'}")
+        f"jails={cfg.jails or 'auto'} commands={'ON' if cfg.allow_commands else 'OFF'}")
     backoff = 0
     while True:
         try:
             jails = jail_list() or cfg.jails
+            executed = poll_commands(cfg, jails)
             statuses = [f2b_status(j) for j in jails]
             payload = {"node": cfg.node, "host": host, "agent": VERSION,
                        "ts": int(time.time()), "jails": statuses,
@@ -348,7 +453,7 @@ def run(cfg: Cfg) -> None:
                 backoff = min(backoff + 1, 12)
             ban_now = sum(s.get("currently_banned") or 0 for s in statuses)
             log(f"jails={len(jails)} banned={ban_now} sent={sent} "
-                f"spool={remaining}")
+                f"cmds={executed} spool={remaining}")
         except Exception as e:                # never die: log and keep going
             backoff = min(backoff + 1, 12)
             log(f"loop error: {type(e).__name__}: {e}")
@@ -432,6 +537,9 @@ def main() -> int:
     ap.add_argument("--once", action="store_true", help="single pass, for testing")
     ap.add_argument("--backfill-all", action="store_true",
                     help="push all rotated logs on disk, then exit")
+    ap.add_argument("--allow-commands", action="store_true",
+                    default=env("F2B_AGENT_ALLOW_COMMANDS", "").strip().lower() in ("1", "true", "yes"),
+                    help="opt-in: allow executing central active-response ban/unban/whitelist commands")
     a = ap.parse_args()
     missing = [n for n in ("central", "node", "key") if not getattr(a, n)]
     if missing:
